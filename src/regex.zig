@@ -553,11 +553,72 @@ pub const Regex = struct {
     /// when the pattern is anchored (`^...`), skipping useless thread
     /// spawns at every input position.
     entry: u32 = 0,
-    /// Allocator that owns this regex (for the lazy Pike-VM scratch).
+    /// Pure-literal fast path when the pattern is just optional `^` + literal
+    /// bytes + optional `$` (dispatches directly to `std.mem` SIMD ops).
+    literal: ?LiteralFast = null,
+    /// Single required starting byte for unanchored patterns (enables
+    /// `memchr` skipping when the lazy DFA is in its idle start state).
+    start_byte: ?u8 = null,
+    /// True when the NFA has no word-boundary assertions and can run the
+    /// byte-class lazy DFA.
+    dfa_eligible: bool = false,
+    /// Allocator that owns this regex (for lazy DFA / Pike-VM scratch).
     owner: ?std.mem.Allocator = null,
+    /// Lazily allocated byte-class DFA cache (bounded; falls back to Pike VM
+    /// on overflow so matching stays linear-time).
+    dfa: ?*LazyDfa = null,
     /// Lazily allocated simulation scratch, reused across matches. Makes
     /// `matches` non-thread-safe per Regex (compile one per thread).
     scratch: ?*Scratch = null,
+
+    const LiteralFast = struct {
+        buf: [64]u8 = undefined,
+        len: u8 = 0,
+        anchored_start: bool = false,
+        anchored_end: bool = false,
+
+        fn slice(self: *const LiteralFast) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    fn singleByteOf(inst: Inst) ?u8 {
+        switch (inst) {
+            .char => |cc| {
+                if (cc.any_high) return null;
+                const p0 = @popCount(cc.set[0]);
+                const p1 = @popCount(cc.set[1]);
+                if (p0 == 1 and p1 == 0) return @intCast(@ctz(cc.set[0]));
+                if (p0 == 0 and p1 == 1) return @intCast(64 + @ctz(cc.set[1]));
+                return null;
+            },
+            .range => |br| return if (br.lo == br.hi) br.lo else null,
+            else => return null,
+        }
+    }
+
+    fn detectLiteral(prog: []const Inst, pat_start: u32) ?LiteralFast {
+        var lit = LiteralFast{};
+        var pc: usize = pat_start;
+        if (pc < prog.len and prog[pc] == .bol) {
+            lit.anchored_start = true;
+            pc += 1;
+        }
+        while (pc < prog.len) : (pc += 1) {
+            if (prog[pc] == .eol) {
+                lit.anchored_end = true;
+                pc += 1;
+                break;
+            }
+            if (prog[pc] == .match) break;
+            const b = singleByteOf(prog[pc]) orelse return null;
+            if (lit.len >= lit.buf.len) return null;
+            lit.buf[lit.len] = b;
+            lit.len += 1;
+        }
+        if (pc < prog.len and prog[pc] == .match) return lit;
+        return null;
+    }
 
     /// Compile a pattern. The program is allocated in `alloc`.
     pub fn compile(alloc: std.mem.Allocator, pattern: []const u8) Error!Regex {
@@ -592,11 +653,38 @@ pub const Regex = struct {
             g.prog[s].split.a = s + 1;
         }
         const prog = try alloc.realloc(g.prog, g.len);
-        return .{ .pattern = pattern, .prog = prog, .entry = entry, .owner = alloc };
+        const lit = detectLiteral(prog, pat_start);
+        var has_wb = false;
+        for (prog[entry..]) |inst| {
+            if (inst == .word_boundary) {
+                has_wb = true;
+                break;
+            }
+        }
+        const start_byte: ?u8 = if (entry == 0 and pat_start < prog.len)
+            singleByteOf(prog[pat_start])
+        else
+            null;
+        return .{
+            .pattern = pattern,
+            .prog = prog,
+            .entry = entry,
+            .literal = lit,
+            .start_byte = start_byte,
+            .dfa_eligible = lit == null and !has_wb,
+            .owner = alloc,
+        };
     }
 
     pub fn deinit(r: *Regex, alloc: std.mem.Allocator) void {
         alloc.free(r.prog);
+        if (r.dfa) |d| {
+            if (r.owner) |o| {
+                d.deinit(o);
+                o.destroy(d);
+            }
+        }
+        r.dfa = null;
         if (r.scratch) |s| {
             if (r.owner) |o| {
                 o.free(s.dense[0]);
@@ -609,6 +697,299 @@ pub const Regex = struct {
         r.scratch = null;
     }
 
+    /// Bounded byte-class lazy DFA. States are memoized on demand up to
+    /// `max_states`; exceeding the cap falls back to the Pike VM, preserving
+    /// guaranteed linear-time matching.
+    const LazyDfa = struct {
+        const max_states: u16 = 256;
+        const unknown_state: u16 = 0xFFFD;
+        const dead_state: u16 = 0xFFFE;
+        const match_state: u16 = 0xFFFF;
+
+        byte_class: [256]u8,
+        class_rep: [256]u8,
+        num_classes: u16,
+        match_empty: bool,
+        start_state: u16,
+        n_states: u16 = 0,
+        /// Flat transition table: `trans[state * num_classes + cls]`.
+        trans: []u16,
+        /// Whether reaching end-of-input in `state` accepts (via `.eol`).
+        accept_eol: [max_states]bool = @splat(false),
+        /// Stored sorted consuming NFA PCs per DFA state (for lazy expansion).
+        state_off: [max_states]u32 = @splat(0),
+        state_len: [max_states]u32 = @splat(0),
+        state_hash: [max_states]u64 = @splat(0),
+        pcs_pool: std.ArrayList(u32) = .empty,
+        /// Scratch for closure computation (reused across cache misses).
+        seen: []u32,
+        gen: u32 = 1,
+        tmp_pcs: []u32,
+        work: [512]u32 = undefined,
+
+        fn init(alloc: std.mem.Allocator, r: *const Regex) Error!*LazyDfa {
+            const d = try alloc.create(LazyDfa);
+            errdefer alloc.destroy(d);
+            var byte_class: [256]u8 = @splat(0);
+            var num_classes: u16 = 1;
+            // Partition 0..255 into exact equivalence classes with respect
+            // to all char/range instructions in the NFA.
+            for (r.prog[r.entry..]) |inst| {
+                if (inst != .char and inst != .range) continue;
+                var has_yes: [256]bool = @splat(false);
+                var has_no: [256]bool = @splat(false);
+                for (0..256) |bi| {
+                    const b: u8 = @intCast(bi);
+                    const m = instMatchesByte(inst, b);
+                    if (m) has_yes[byte_class[b]] = true else has_no[byte_class[b]] = true;
+                }
+                var remap: [256]u8 = undefined;
+                for (0..num_classes) |ci| {
+                    remap[ci] = @intCast(ci);
+                    if (has_yes[ci] and has_no[ci] and num_classes < 256) {
+                        remap[ci] = @intCast(num_classes);
+                        num_classes += 1;
+                    }
+                }
+                for (0..256) |bi| {
+                    const b: u8 = @intCast(bi);
+                    const c = byte_class[b];
+                    if (remap[c] != c and instMatchesByte(inst, b)) {
+                        byte_class[b] = remap[c];
+                    }
+                }
+            }
+            var class_rep: [256]u8 = @splat(0);
+            var seen_cls: [256]bool = @splat(false);
+            for (0..256) |bi| {
+                const b: u8 = @intCast(bi);
+                const c = byte_class[b];
+                if (!seen_cls[c]) {
+                    seen_cls[c] = true;
+                    class_rep[c] = b;
+                }
+            }
+            const trans = try alloc.alloc(u16, @as(usize, max_states) * @as(usize, num_classes));
+            errdefer alloc.free(trans);
+            const seen = try alloc.alloc(u32, r.prog.len);
+            errdefer alloc.free(seen);
+            @memset(seen, 0);
+            const tmp_pcs = try alloc.alloc(u32, r.prog.len);
+            errdefer alloc.free(tmp_pcs);
+
+            d.* = .{
+                .byte_class = byte_class,
+                .class_rep = class_rep,
+                .num_classes = num_classes,
+                .match_empty = false,
+                .start_state = dead_state,
+                .trans = trans,
+                .seen = seen,
+                .tmp_pcs = tmp_pcs,
+            };
+            // Empty-input match check (at_bol = true, at_eol = true).
+            d.match_empty = d.closure(r, &.{r.entry}, true, true).matched;
+            // Non-empty start state (at_bol = true, at_eol = false).
+            const res = d.closure(r, &.{r.entry}, true, false);
+            if (res.matched) {
+                d.start_state = match_state;
+            } else {
+                const eol_ok = d.closure(r, &.{r.entry}, true, true).matched;
+                d.start_state = d.internState(alloc, res.pcs, eol_ok) orelse dead_state;
+            }
+            return d;
+        }
+
+        fn deinit(d: *LazyDfa, alloc: std.mem.Allocator) void {
+            alloc.free(d.trans);
+            alloc.free(d.seen);
+            alloc.free(d.tmp_pcs);
+            d.pcs_pool.deinit(alloc);
+        }
+
+        inline fn instMatchesByte(inst: Inst, b: u8) bool {
+            return switch (inst) {
+                .char => |cc| bitsetHas(cc.set, b) or (cc.any_high and b >= 0x80),
+                .range => |br| b >= br.lo and b <= br.hi,
+                else => false,
+            };
+        }
+
+        const ClosureResult = struct {
+            pcs: []u32,
+            matched: bool,
+            accept_eol: bool,
+        };
+
+        /// Compute epsilon closure from `seeds`, recording only consuming
+        /// instructions (`char`/`range`) and whether `.match` is reached
+        /// (directly or via `.eol` when `check_eol_separately`).
+        fn closure(d: *LazyDfa, r: *const Regex, seeds: []const u32, at_bol: bool, at_eol: bool) ClosureResult {
+            d.gen +%= 1;
+            if (d.gen == 0) {
+                @memset(d.seen, 0);
+                d.gen = 1;
+            }
+            var depth: usize = 0;
+            for (seeds) |s| {
+                if (depth < d.work.len) {
+                    d.work[depth] = s;
+                    depth += 1;
+                }
+            }
+            var count: usize = 0;
+            var matched = false;
+            var eol_seeds: [64]u32 = undefined;
+            var n_eol_seeds: usize = 0;
+            while (depth > 0) {
+                depth -= 1;
+                const pc = d.work[depth];
+                if (d.seen[pc] == d.gen) continue;
+                d.seen[pc] = d.gen;
+                switch (r.prog[pc]) {
+                    .match => matched = true,
+                    .char, .range => {
+                        d.tmp_pcs[count] = pc;
+                        count += 1;
+                    },
+                    .jmp => |t| {
+                        if (depth < d.work.len) {
+                            d.work[depth] = t;
+                            depth += 1;
+                        }
+                    },
+                    .split => |sp2| {
+                        if (depth < d.work.len) {
+                            d.work[depth] = sp2.b;
+                            depth += 1;
+                        }
+                        if (depth < d.work.len) {
+                            d.work[depth] = sp2.a;
+                            depth += 1;
+                        }
+                    },
+                    .bol => {
+                        if (at_bol and depth < d.work.len) {
+                            d.work[depth] = pc + 1;
+                            depth += 1;
+                        }
+                    },
+                    .eol => {
+                        if (at_eol) {
+                            if (depth < d.work.len) {
+                                d.work[depth] = pc + 1;
+                                depth += 1;
+                            }
+                        } else if (n_eol_seeds < eol_seeds.len) {
+                            eol_seeds[n_eol_seeds] = pc + 1;
+                            n_eol_seeds += 1;
+                        }
+                    },
+                    .word_boundary => {},
+                }
+            }
+            var accept_eol = matched;
+            if (!accept_eol and n_eol_seeds > 0) {
+                // Check if any pending `.eol` continuation reaches `.match`.
+                d.gen +%= 1;
+                if (d.gen == 0) {
+                    @memset(d.seen, 0);
+                    d.gen = 1;
+                }
+                depth = 0;
+                for (eol_seeds[0..n_eol_seeds]) |es| {
+                    if (depth < d.work.len) {
+                        d.work[depth] = es;
+                        depth += 1;
+                    }
+                }
+                while (depth > 0) {
+                    depth -= 1;
+                    const pc = d.work[depth];
+                    if (d.seen[pc] == d.gen) continue;
+                    d.seen[pc] = d.gen;
+                    switch (r.prog[pc]) {
+                        .match => {
+                            accept_eol = true;
+                            break;
+                        },
+                        .jmp => |t| {
+                            if (depth < d.work.len) {
+                                d.work[depth] = t;
+                                depth += 1;
+                            }
+                        },
+                        .split => |sp2| {
+                            if (depth < d.work.len) {
+                                d.work[depth] = sp2.b;
+                                depth += 1;
+                            }
+                            if (depth < d.work.len) {
+                                d.work[depth] = sp2.a;
+                                depth += 1;
+                            }
+                        },
+                        .eol => {
+                            if (depth < d.work.len) {
+                                d.work[depth] = pc + 1;
+                                depth += 1;
+                            }
+                        },
+                        else => {},
+                    }
+                }
+            }
+            std.mem.sort(u32, d.tmp_pcs[0..count], {}, std.sort.asc(u32));
+            return .{ .pcs = d.tmp_pcs[0..count], .matched = matched, .accept_eol = accept_eol };
+        }
+
+        fn internState(d: *LazyDfa, alloc: std.mem.Allocator, pcs: []const u32, accept_eol: bool) ?u16 {
+            if (pcs.len == 0 and !accept_eol) return dead_state;
+            var h: u64 = if (accept_eol) 0x9E3779B97F4A7C15 else 0x517CC1B727220A95;
+            for (pcs) |pc| h = (h ^ pc) *% 0x100000001B3;
+            for (0..d.n_states) |si| {
+                if (d.state_hash[si] == h and d.accept_eol[si] == accept_eol and d.state_len[si] == pcs.len) {
+                    const existing = d.pcs_pool.items[d.state_off[si]..][0..d.state_len[si]];
+                    if (std.mem.eql(u32, existing, pcs)) return @intCast(si);
+                }
+            }
+            if (d.n_states >= max_states) return null;
+            const id = d.n_states;
+            const off: u32 = @intCast(d.pcs_pool.items.len);
+            d.pcs_pool.appendSlice(alloc, pcs) catch return null;
+            d.state_off[id] = off;
+            d.state_len[id] = @intCast(pcs.len);
+            d.state_hash[id] = h;
+            d.accept_eol[id] = accept_eol;
+            const stride: usize = d.num_classes;
+            @memset(d.trans[@as(usize, id) * stride ..][0..stride], unknown_state);
+            d.n_states += 1;
+            return id;
+        }
+
+        fn computeNext(d: *LazyDfa, r: *const Regex, state: u16, cls: u8) ?u16 {
+            const alloc = r.owner orelse return null;
+            const rep = d.class_rep[cls];
+            const src_pcs = d.pcs_pool.items[d.state_off[state]..][0..d.state_len[state]];
+            var next_seeds: [512]u32 = undefined;
+            var n_seeds: usize = 0;
+            for (src_pcs) |pc| {
+                if (instMatchesByte(r.prog[pc], rep)) {
+                    if (n_seeds >= next_seeds.len) return null;
+                    next_seeds[n_seeds] = pc + 1;
+                    n_seeds += 1;
+                }
+            }
+            const res = d.closure(r, next_seeds[0..n_seeds], false, false);
+            const next_id: u16 = if (res.matched)
+                match_state
+            else
+                (d.internState(alloc, res.pcs, res.accept_eol) orelse return null);
+            d.trans[@as(usize, state) * @as(usize, d.num_classes) + cls] = next_id;
+            return next_id;
+        }
+    };
+
     /// Pike-VM scratch: two thread lists with generation-stamped `seen`
     /// arrays (no clearing between steps), swapped by index.
     pub const Scratch = struct {
@@ -617,6 +998,7 @@ pub const Regex = struct {
         gen: [2]u32,
         count: [2]usize,
         cur: usize,
+        work: [512]u32 = undefined,
     };
 
     fn ensureScratch(r: *Regex) Error!void {
@@ -637,22 +1019,68 @@ pub const Regex = struct {
         r.scratch = s;
     }
 
+    fn ensureDfa(r: *Regex) Error!*LazyDfa {
+        if (r.dfa) |d| return d;
+        const alloc = r.owner orelse return error.OutOfMemory;
+        const d = try LazyDfa.init(alloc, r);
+        r.dfa = d;
+        return d;
+    }
+
     /// Report whether the regex matches anywhere in `input`.
     pub fn matches(r: *Regex, input: []const u8) bool {
+        if (r.literal) |*lit| {
+            const pat = lit.slice();
+            if (lit.anchored_start and lit.anchored_end) return std.mem.eql(u8, input, pat);
+            if (lit.anchored_start) return std.mem.startsWith(u8, input, pat);
+            if (lit.anchored_end) return std.mem.endsWith(u8, input, pat);
+            return pat.len == 0 or std.mem.indexOf(u8, input, pat) != null;
+        }
         if (r.prog.len == 0) return false;
+        if (r.dfa_eligible) {
+            if (r.ensureDfa()) |d| {
+                if (input.len == 0) return d.match_empty;
+                var state = d.start_state;
+                if (state == LazyDfa.match_state) return true;
+                if (state == LazyDfa.dead_state) return false;
+                const stride: usize = d.num_classes;
+                const trans = d.trans;
+                const bclass = &d.byte_class;
+                const skip_byte: ?u8 = if (r.start_byte != null and !d.accept_eol[state]) r.start_byte else null;
+                var sp: usize = 0;
+                while (sp < input.len) {
+                    if (skip_byte) |b0| {
+                        if (state == 0) {
+                            sp = std.mem.indexOfScalarPos(u8, input, sp, b0) orelse return false;
+                        }
+                    }
+                    const cls = bclass[input[sp]];
+                    var next = trans[@as(usize, state) * stride + cls];
+                    if (next == LazyDfa.unknown_state) {
+                        next = d.computeNext(r, state, cls) orelse return r.matchesPike(input);
+                    }
+                    if (next == LazyDfa.match_state) return true;
+                    if (next == LazyDfa.dead_state) return false;
+                    state = next;
+                    sp += 1;
+                }
+                return d.accept_eol[state];
+            } else |_| {}
+        }
+        return r.matchesPike(input);
+    }
+
+    fn matchesPike(r: *Regex, input: []const u8) bool {
         r.ensureScratch() catch return false;
         const s = r.scratch.?;
         var a = s.cur;
         s.gen[a] +%= 1;
         s.count[a] = 0;
-        addThread(r, s, a, r.entry, input, 0);
+        if (addThread(r, s, a, r.entry, input, 0)) return true;
         var sp: usize = 0;
         while (true) {
             const count = s.count[a];
             const dense = s.dense[a];
-            for (dense[0..count]) |pc| {
-                if (r.prog[pc] == .match) return true;
-            }
             if (sp >= input.len or count == 0) return false;
             const c = input[sp];
             const b = 1 - a;
@@ -662,12 +1090,12 @@ pub const Regex = struct {
                 switch (r.prog[pc]) {
                     .char => |cc| {
                         if (bitsetHas(cc.set, c) or (cc.any_high and c >= 0x80)) {
-                            addThread(r, s, b, pc + 1, input, sp + 1);
+                            if (addThread(r, s, b, pc + 1, input, sp + 1)) return true;
                         }
                     },
                     .range => |br| {
                         if (c >= br.lo and c <= br.hi) {
-                            addThread(r, s, b, pc + 1, input, sp + 1);
+                            if (addThread(r, s, b, pc + 1, input, sp + 1)) return true;
                         }
                     },
                     else => {},
@@ -682,9 +1110,11 @@ pub const Regex = struct {
         return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
     }
 
-    /// Epsilon closure with an explicit stack (bounded by program size).
-    fn addThread(r: *Regex, s: *Scratch, list: usize, pc_in: u32, input: []const u8, pos: usize) void {
-        var stack: [512]u32 = undefined;
+    /// Epsilon closure using `s.work` (avoids per-call stack init and only
+    /// appends consuming instructions to `dense`). Returns true immediately
+    /// when `.match` is reached.
+    fn addThread(r: *Regex, s: *Scratch, list: usize, pc_in: u32, input: []const u8, pos: usize) bool {
+        const stack = &s.work;
         var depth: usize = 0;
         stack[depth] = pc_in;
         depth += 1;
@@ -693,9 +1123,12 @@ pub const Regex = struct {
             const pc = stack[depth];
             if (s.seen[list][pc] == s.gen[list]) continue;
             s.seen[list][pc] = s.gen[list];
-            s.dense[list][s.count[list]] = pc;
-            s.count[list] += 1;
             switch (r.prog[pc]) {
+                .match => return true,
+                .char, .range => {
+                    s.dense[list][s.count[list]] = pc;
+                    s.count[list] += 1;
+                },
                 .jmp => |t| {
                     if (depth < stack.len) {
                         stack[depth] = t;
@@ -733,9 +1166,9 @@ pub const Regex = struct {
                         depth += 1;
                     }
                 },
-                else => {},
             }
         }
+        return false;
     }
 };
 
@@ -838,5 +1271,34 @@ const tests = struct {
         defer testing.allocator.free(big);
         @memset(big, 'a');
         try testing.expect(!re.matches(big));
+    }
+
+    test "lazy dfa edge cases and pike fallback" {
+        // Pure-literal fast paths (unanchored, ^, $, ^...$, empty).
+        try testing.expect(try m("gateway", "services/payments-gateway/health"));
+        try testing.expect(!try m("gateway", "services/payments/health"));
+        try testing.expect(try m("^/api/", "/api/v2/items"));
+        try testing.expect(!try m("^/api/", "x/api/v2/items"));
+        try testing.expect(try m("health$", "/api/health"));
+        try testing.expect(!try m("health$", "/api/healthz"));
+        try testing.expect(try m("^exact$", "exact"));
+        try testing.expect(!try m("^exact$", "exact!"));
+        // Unanchored start_byte skip with repeated false starts.
+        try testing.expect(try m("env=prod-[a-z]+-[0-9]+", "eeeenv=dev-x-1&env=prod-app-42"));
+        try testing.expect(!try m("env=prod-[a-z]+-[0-9]+", "eeeenv=dev-x-1"));
+        // Alternation with mixed anchors.
+        try testing.expect(try m("^foo|bar$", "fooxxx"));
+        try testing.expect(try m("^foo|bar$", "xxxbar"));
+        try testing.expect(!try m("^foo|bar$", "xfooxbarx"));
+        // Pattern whose subset construction exceeds 256 DFA states falls back
+        // cleanly to the Pike VM without losing accuracy.
+        var re = try Regex.compile(testing.allocator, "1[01]{9}$");
+        defer re.deinit(testing.allocator);
+        var buf: [512]u8 = undefined;
+        for (&buf, 0..) |*b, i| b.* = if ((i *% 7 + 3) % 2 == 0) '0' else '1';
+        @memcpy(buf[buf.len - 10 ..], "1010101010");
+        try testing.expect(re.matches(&buf));
+        buf[buf.len - 10] = '0';
+        try testing.expect(!re.matches(&buf));
     }
 };

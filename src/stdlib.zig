@@ -663,10 +663,7 @@ fn matches(c: *Ctx, args: []const Value) Error!Value {
     if (args[0] != .string_t or args[1] != .string_t) return c.noOverload(.matches, args);
     const input = args[0].string_t;
     const pattern = args[1].string_t;
-    var re = regex.Regex.compile(c.alloc, pattern) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return c.fail("invalid regular expression: {s}", .{pattern}),
-    };
+    const re = try cachedRegex(c, pattern);
     return .{ .bool_t = re.matches(input) };
 }
 
