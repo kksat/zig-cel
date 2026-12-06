@@ -94,6 +94,8 @@ const cases = [_]Case{
     .{ .name = "ext_size_long_str", .expr = "size(long_str) == 256" },
     .{ .name = "ext_greatest_100", .expr = "math.greatest(items100) == 100", .ext = .{ .math = true } },
     .{ .name = "ext_join_words", .expr = "words.join(',') != ''", .ext = .{ .strings = true } },
+    .{ .name = "vm_arith_index_size", .expr = "(items[0] + items[1] * 3 - 1) % 7 == 6 && size(items) == 10 && size(name) == 20" },
+    .{ .name = "vm_macro_loop_100", .expr = "items100.all(x, x > 0)" },
 };
 
 /// Counting allocator: tracks allocation count and bytes.

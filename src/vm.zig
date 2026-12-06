@@ -56,10 +56,6 @@ pub const Error = error{ Compile, OutOfMemory };
 /// instruction budget, or cooperative cancellation.
 pub const RunError = error{ OutOfMemory, BudgetExceeded, Canceled };
 
-/// Errors internal to the exec loop (error *values* ride the operand stack
-/// as `RunResult.err`; these are control-flow failures that abort the run).
-const ExecError = error{ Eval, OutOfMemory, BudgetExceeded, Canceled };
-
 /// Cooperative cancellation for `Program.run`. Polling happens at
 /// instruction granularity, so a run aborts promptly even inside a long
 /// comprehension.
@@ -115,6 +111,24 @@ pub const Op = enum(u8) {
     select_qualified,
     /// a: function id, b: arity. Pops args; propagates error args.
     call,
+    /// Specialized fast-path opcodes for hot standard operators (arity 2,
+    /// except size_op which is arity 1). Fall back to stdlib on non-fast types.
+    add_op,
+    sub_op,
+    mul_op,
+    div_op,
+    rem_op,
+    eq_op,
+    ne_op,
+    lt_op,
+    le_op,
+    gt_op,
+    ge_op,
+    index_op,
+    size_op,
+    /// Fused comparison: local[a] <c: FnId> const[b] or local[b].
+    cmp_local_const,
+    cmp_local_local,
     /// a: host function index, b: arity. Pops args; propagates error
     /// args; invokes the registered host function.
     call_host,
@@ -236,13 +250,11 @@ pub const Program = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => unreachable,
         };
-        const r = vm.exec(0, @intCast(prog.insts.len)) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Eval => return .{ .err = vm.ctx.err_msg },
-            error.BudgetExceeded => return error.BudgetExceeded,
-            error.Canceled => return error.Canceled,
+        const r = try vm.execStackVal(0, @intCast(prog.insts.len));
+        return switch (r) {
+            .val => |v| .{ .value = v },
+            .err => |e| .{ .err = e.msg },
         };
-        return .{ .value = r };
     }
 
     pub fn deinit(prog: *Program, alloc: std.mem.Allocator) void {
@@ -287,10 +299,6 @@ const Vm = struct {
     fn pop(vm: *Vm) StackVal {
         vm.sp -= 1;
         return vm.prog.stack[vm.sp];
-    }
-
-    fn peek(vm: *Vm) StackVal {
-        return vm.prog.stack[vm.sp - 1];
     }
 
     fn pushErr(vm: *Vm, comptime fmt: []const u8, args: anytype) void {
@@ -380,21 +388,11 @@ const Vm = struct {
         return .{ .err = .{ .msg = msg, .unbound = false } };
     }
 
-    /// Execute instructions in [start, stop). Sub-programs (predicate and
-    /// transform ranges) run on the same stack; each leaves exactly one
-    /// value.
-    ///
-    /// Run limits are enforced here rather than per instruction: within one
-    /// exec invocation the program counter only moves forward through
-    /// [start, stop) (all jumps are forward), so the invocation executes at
-    /// most `stop - start` instructions. Charging that range on entry makes
-    /// `max_steps` an exact count for straight-line code and a conservative
-    /// upper bound when `&&`/`||`/`?:` short-circuit, while keeping the
-    /// dispatch loop free of per-instruction bookkeeping (measured ~10%
-    /// regression on macro-heavy expressions otherwise). Comprehension
-    /// iterations each enter exec once (via subrun), so cancellation and
-    /// budget aborts happen at iteration granularity.
-    fn exec(vm: *Vm, start: u32, stop: u32) ExecError!Value {
+    /// Execute instructions in [start, stop), returning the resulting
+    /// StackVal directly (no error-union unwinding for CEL error values).
+    /// Uses a labeled switch for direct-threaded dispatch; every program
+    /// and sub-program ends with `.ret`.
+    fn execStackVal(vm: *Vm, start: u32, stop: u32) RunError!StackVal {
         if (vm.limited) {
             if (vm.max_steps) |max| {
                 vm.steps += stop - start;
@@ -404,235 +402,508 @@ const Vm = struct {
                 if (c.isCanceled()) return error.Canceled;
             }
         }
+        const insts = vm.prog.insts;
+        const consts = vm.prog.consts;
+        const locals = vm.prog.locals;
+        const stack = vm.prog.stack;
         var pc = start;
-        while (pc < stop) {
-            const inst = vm.prog.insts[pc];
-            switch (inst.op) {
-                .push_const => {
-                    vm.push(.{ .val = vm.prog.consts[inst.a] });
-                    pc += 1;
-                },
-                .push_local => {
-                    vm.push(.{ .val = vm.prog.locals[inst.a] });
-                    pc += 1;
-                },
-                .push_var => {
-                    vm.push(vm.prog.resolved_vars[inst.a]);
-                    pc += 1;
-                },
-                .select, .select_test => {
-                    const operand = vm.pop();
-                    try vm.doSelect(inst, operand);
-                    pc += 1;
-                },
-                .select_qualified => {
-                    const operand = vm.pop();
-                    vm.push(try vm.resolveQualified(inst, operand));
-                    pc += 1;
-                },
-                .call => {
-                    try vm.doCall(inst);
-                    pc += 1;
-                },
-                .call_host => {
-                    try vm.doHostCall(inst);
-                    pc += 1;
-                },
-                .matches_const => {
-                    const input = vm.pop();
-                    switch (input) {
-                        .err => vm.push(input),
-                        .val => |v| {
-                            if (v != .string_t) {
-                                _ = vm.ctx.noOverload(.matches, &.{v}) catch {};
-                                vm.pushCtxError();
+        sw: switch (insts[pc].op) {
+            .push_const => {
+                stack[vm.sp] = .{ .val = consts[insts[pc].a] };
+                vm.sp += 1;
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .push_local => {
+                stack[vm.sp] = .{ .val = locals[insts[pc].a] };
+                vm.sp += 1;
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .push_var => {
+                stack[vm.sp] = vm.prog.resolved_vars[insts[pc].a];
+                vm.sp += 1;
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .select, .select_test => {
+                const inst = insts[pc];
+                const operand = vm.pop();
+                vm.doSelect(inst, operand);
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .select_qualified => {
+                const inst = insts[pc];
+                const operand = vm.pop();
+                vm.push(vm.resolveQualified(inst, operand));
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .call => {
+                try vm.doCall(insts[pc]);
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .add_op, .sub_op, .mul_op, .div_op, .rem_op => |op| {
+                const a_sv = stack[vm.sp - 2];
+                const b_sv = stack[vm.sp - 1];
+                if (a_sv == .val and b_sv == .val and a_sv.val == .int_t and b_sv.val == .int_t) {
+                    const x = a_sv.val.int_t;
+                    const y = b_sv.val.int_t;
+                    vm.sp -= 2;
+                    switch (op) {
+                        .add_op => {
+                            const r = @addWithOverflow(x, y);
+                            if (r[1] == 0) {
+                                stack[vm.sp] = .{ .val = .{ .int_t = r[0] } };
+                                vm.sp += 1;
                             } else {
-                                const re = vm.prog.regexes[inst.a];
-                                vm.push(.{ .val = .{ .bool_t = re.matches(v.string_t) } });
+                                vm.pushErr("return error for overflow: integer addition {d} + {d}", .{ x, y });
                             }
                         },
-                    }
-                    pc += 1;
-                },
-                .jump => pc = inst.a,
-                .cond_jump => {
-                    const cond = vm.pop();
-                    switch (cond) {
-                        .err => {
-                            vm.push(cond);
-                            pc = inst.c;
-                        },
-                        .val => |v| {
-                            if (v == .bool_t) {
-                                pc = if (v.bool_t) inst.a else inst.b;
+                        .sub_op => {
+                            const r = @subWithOverflow(x, y);
+                            if (r[1] == 0) {
+                                stack[vm.sp] = .{ .val = .{ .int_t = r[0] } };
+                                vm.sp += 1;
                             } else {
-                                _ = vm.ctx.noOverload(.ternary, &.{v}) catch {};
-                                vm.pushCtxError();
-                                pc = inst.c;
+                                vm.pushErr("return error for overflow: integer subtraction {d} - {d}", .{ x, y });
                             }
                         },
-                    }
-                },
-                .and_check, .or_check => {
-                    const absorbing = inst.op == .or_check;
-                    const top = vm.peek();
-                    if (top == .val and top.val == .bool_t and top.val.bool_t == absorbing) {
-                        pc = inst.a;
-                    } else {
-                        pc += 1;
-                    }
-                },
-                .and_merge, .or_merge => {
-                    const rhs = vm.pop();
-                    const lhs = vm.pop();
-                    vm.push(try vm.mergeLogical(inst.op == .or_merge, lhs, rhs));
-                    pc += 1;
-                },
-                .not => {
-                    const v = vm.pop();
-                    switch (v) {
-                        .err => vm.push(v),
-                        .val => |x| {
-                            if (x == .bool_t) {
-                                vm.push(.{ .val = .{ .bool_t = !x.bool_t } });
+                        .mul_op => {
+                            const r = @mulWithOverflow(x, y);
+                            if (r[1] == 0) {
+                                stack[vm.sp] = .{ .val = .{ .int_t = r[0] } };
+                                vm.sp += 1;
                             } else {
-                                _ = vm.ctx.noOverload(.not, &.{x}) catch {};
-                                vm.pushCtxError();
+                                vm.pushErr("return error for overflow: integer multiplication {d} * {d}", .{ x, y });
                             }
                         },
-                    }
-                    pc += 1;
-                },
-                .neg => {
-                    const v = vm.pop();
-                    switch (v) {
-                        .err => vm.push(v),
-                        .val => |x| {
-                            switch (x) {
-                                .int_t => |i| {
-                                    if (i == std.math.minInt(i64)) {
-                                        vm.pushErr("return error for overflow: negation of min int", .{});
-                                    } else {
-                                        vm.push(.{ .val = .{ .int_t = -i } });
-                                    }
-                                },
-                                .double_t => |d| vm.push(.{ .val = .{ .double_t = -d } }),
-                                else => {
-                                    _ = vm.ctx.noOverload(.neg, &.{x}) catch {};
-                                    vm.pushCtxError();
-                                },
+                        .div_op => {
+                            if (y == 0) {
+                                vm.pushErr("divide by zero (integer division by zero)", .{});
+                            } else if (x == std.math.minInt(i64) and y == -1) {
+                                vm.pushErr("return error for overflow: integer division overflow", .{});
+                            } else {
+                                stack[vm.sp] = .{ .val = .{ .int_t = @divTrunc(x, y) } };
+                                vm.sp += 1;
                             }
                         },
+                        .rem_op => {
+                            if (y == 0) {
+                                vm.pushErr("modulus by zero", .{});
+                            } else if (x == std.math.minInt(i64) and y == -1) {
+                                vm.pushErr("return error for overflow: integer modulus overflow", .{});
+                            } else {
+                                stack[vm.sp] = .{ .val = .{ .int_t = @rem(x, y) } };
+                                vm.sp += 1;
+                            }
+                        },
+                        else => unreachable,
                     }
-                    pc += 1;
-                },
-                .macro_all, .macro_exists, .macro_exists_one, .macro_filter, .macro_map, .macro_map3 => {
-                    try vm.doMacro(inst);
-                    pc += 1;
-                },
-                .fail => {
-                    vm.sp -= inst.b;
-                    const msg = vm.prog.consts[inst.a].string_t;
-                    vm.push(.{ .err = .{ .msg = msg, .unbound = false } });
-                    pc += 1;
-                },
-                .make_list => {
-                    const n: usize = inst.a;
-                    var failed: ?StackVal = null;
-                    for (0..n) |i| {
-                        const sv = vm.prog.stack[vm.sp - n + i];
-                        if (sv == .err and failed == null) failed = sv;
-                    }
-                    if (failed) |f| {
-                        vm.sp -= n;
-                        vm.push(f);
-                        pc += 1;
-                        continue;
-                    }
-                    const items = vm.ctx.alloc.alloc(Value, n) catch {
-                        vm.sp -= n;
-                        vm.push(errOf("out of memory"));
-                        pc += 1;
-                        continue;
+                } else {
+                    const fid: stdlib.FnId = switch (op) {
+                        .add_op => .add,
+                        .sub_op => .sub,
+                        .mul_op => .mul,
+                        .div_op => .div,
+                        .rem_op => .rem,
+                        else => unreachable,
                     };
-                    for (0..n) |i| items[i] = vm.prog.stack[vm.sp - n + i].val;
-                    vm.sp -= n;
-                    vm.push(.{ .val = .{ .list_t = items } });
-                    pc += 1;
-                },
-                .make_map => {
-                    const n: usize = inst.a;
-                    var failed: ?StackVal = null;
-                    var bad_key = false;
-                    for (0..n) |i| {
-                        const k = vm.prog.stack[vm.sp - 2 * n + 2 * i];
-                        const v = vm.prog.stack[vm.sp - 2 * n + 2 * i + 1];
-                        if (failed == null) {
-                            if (k == .err) {
-                                failed = k;
-                            } else if (v == .err) {
-                                failed = v;
-                            } else switch (k.val) {
-                                .int_t, .uint_t, .bool_t, .string_t => {},
-                                else => bad_key = true,
+                    try vm.callStdlibSlow(fid, 2);
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .eq_op, .ne_op => |op| {
+                const b = stack[vm.sp - 1];
+                const a = stack[vm.sp - 2];
+                vm.sp -= 2;
+                if (a == .err) {
+                    stack[vm.sp] = a;
+                } else if (b == .err) {
+                    stack[vm.sp] = b;
+                } else {
+                    const eq = if (a.val == .int_t and b.val == .int_t)
+                        a.val.int_t == b.val.int_t
+                    else
+                        Value.eql(a.val, b.val);
+                    stack[vm.sp] = .{ .val = .{ .bool_t = if (op == .eq_op) eq else !eq } };
+                }
+                vm.sp += 1;
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .lt_op, .le_op, .gt_op, .ge_op => |op| {
+                const a = stack[vm.sp - 2];
+                const b = stack[vm.sp - 1];
+                if (a == .val and b == .val and a.val == .int_t and b.val == .int_t) {
+                    const x = a.val.int_t;
+                    const y = b.val.int_t;
+                    vm.sp -= 2;
+                    const res = switch (op) {
+                        .lt_op => x < y,
+                        .le_op => x <= y,
+                        .gt_op => x > y,
+                        .ge_op => x >= y,
+                        else => unreachable,
+                    };
+                    stack[vm.sp] = .{ .val = .{ .bool_t = res } };
+                    vm.sp += 1;
+                } else {
+                    const fid: stdlib.FnId = switch (op) {
+                        .lt_op => .lt,
+                        .le_op => .le,
+                        .gt_op => .gt,
+                        .ge_op => .ge,
+                        else => unreachable,
+                    };
+                    try vm.callStdlibSlow(fid, 2);
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .index_op => {
+                const a = stack[vm.sp - 2];
+                const b = stack[vm.sp - 1];
+                if (a == .val and b == .val) {
+                    switch (a.val) {
+                        .list_t => |l| {
+                            if (b.val == .int_t) {
+                                const idx = b.val.int_t;
+                                if (idx >= 0 and idx < l.len) {
+                                    vm.sp -= 2;
+                                    stack[vm.sp] = .{ .val = l[@intCast(idx)] };
+                                    vm.sp += 1;
+                                    pc += 1;
+                                    continue :sw insts[pc].op;
+                                }
                             }
+                        },
+                        .map_t => |m| {
+                            if (m.get(b.val)) |val| {
+                                vm.sp -= 2;
+                                stack[vm.sp] = .{ .val = val };
+                                vm.sp += 1;
+                                pc += 1;
+                                continue :sw insts[pc].op;
+                            }
+                        },
+                        else => {},
+                    }
+                }
+                try vm.callStdlibSlow(.index, 2);
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .size_op => {
+                const sv = stack[vm.sp - 1];
+                if (sv == .val) {
+                    const n: ?i64 = switch (sv.val) {
+                        .list_t => |l| @intCast(l.len),
+                        .bytes_t => |s| @intCast(s.len),
+                        .map_t => |m| @intCast(m.size()),
+                        .string_t => |s| blk: {
+                            var i: usize = 0;
+                            const V = @Vector(16, u8);
+                            while (i + 16 <= s.len) : (i += 16) {
+                                const chunk: V = s[i..][0..16].*;
+                                if (@reduce(.Or, chunk) >= 0x80) break;
+                            }
+                            var count: i64 = @intCast(i);
+                            while (i < s.len) {
+                                const b0 = s[i];
+                                if (b0 < 0x80) {
+                                    i += 1;
+                                } else {
+                                    const l = std.unicode.utf8ByteSequenceLength(b0) catch break :blk null;
+                                    i += l;
+                                }
+                                count += 1;
+                            }
+                            break :blk count;
+                        },
+                        else => null,
+                    };
+                    if (n) |count| {
+                        stack[vm.sp - 1] = .{ .val = .{ .int_t = count } };
+                        pc += 1;
+                        continue :sw insts[pc].op;
+                    }
+                }
+                try vm.callStdlibSlow(.size, 1);
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .cmp_local_const, .cmp_local_local => |op| {
+                const inst = insts[pc];
+                const lhs = locals[inst.a];
+                const rhs = if (op == .cmp_local_const) consts[inst.b] else locals[inst.b];
+                const fid: stdlib.FnId = @fromBackingInt(@intCast(inst.c));
+                stack[vm.sp] = try vm.evalCmpValues(fid, lhs, rhs);
+                vm.sp += 1;
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .call_host => {
+                try vm.doHostCall(insts[pc]);
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .matches_const => {
+                const inst = insts[pc];
+                const input = vm.pop();
+                switch (input) {
+                    .err => vm.push(input),
+                    .val => |v| {
+                        if (v != .string_t) {
+                            _ = vm.ctx.noOverload(.matches, &.{v}) catch {};
+                            vm.pushCtxError();
+                        } else {
+                            const re = vm.prog.regexes[inst.a];
+                            vm.push(.{ .val = .{ .bool_t = re.matches(v.string_t) } });
+                        }
+                    },
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .jump => {
+                pc = insts[pc].a;
+                continue :sw insts[pc].op;
+            },
+            .cond_jump => {
+                const inst = insts[pc];
+                const cond = vm.pop();
+                switch (cond) {
+                    .err => {
+                        vm.push(cond);
+                        pc = inst.c;
+                    },
+                    .val => |v| {
+                        if (v == .bool_t) {
+                            pc = if (v.bool_t) inst.a else inst.b;
+                        } else {
+                            _ = vm.ctx.noOverload(.ternary, &.{v}) catch {};
+                            vm.pushCtxError();
+                            pc = inst.c;
+                        }
+                    },
+                }
+                continue :sw insts[pc].op;
+            },
+            .and_check, .or_check => |op| {
+                const inst = insts[pc];
+                const absorbing = op == .or_check;
+                const top = stack[vm.sp - 1];
+                if (top == .val and top.val == .bool_t and top.val.bool_t == absorbing) {
+                    pc = inst.a;
+                } else {
+                    pc += 1;
+                }
+                continue :sw insts[pc].op;
+            },
+            .and_merge, .or_merge => |op| {
+                const rhs = vm.pop();
+                const lhs = vm.pop();
+                vm.push(vm.mergeLogical(op == .or_merge, lhs, rhs));
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .not => {
+                const v = vm.pop();
+                switch (v) {
+                    .err => vm.push(v),
+                    .val => |x| {
+                        if (x == .bool_t) {
+                            vm.push(.{ .val = .{ .bool_t = !x.bool_t } });
+                        } else {
+                            _ = vm.ctx.noOverload(.not, &.{x}) catch {};
+                            vm.pushCtxError();
+                        }
+                    },
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .neg => {
+                const v = vm.pop();
+                switch (v) {
+                    .err => vm.push(v),
+                    .val => |x| {
+                        switch (x) {
+                            .int_t => |i| {
+                                if (i == std.math.minInt(i64)) {
+                                    vm.pushErr("return error for overflow: negation of min int", .{});
+                                } else {
+                                    vm.push(.{ .val = .{ .int_t = -i } });
+                                }
+                            },
+                            .double_t => |d| vm.push(.{ .val = .{ .double_t = -d } }),
+                            else => {
+                                _ = vm.ctx.noOverload(.neg, &.{x}) catch {};
+                                vm.pushCtxError();
+                            },
+                        }
+                    },
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .macro_all, .macro_exists, .macro_exists_one, .macro_filter, .macro_map, .macro_map3 => {
+                try vm.doMacro(insts[pc]);
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .fail => {
+                const inst = insts[pc];
+                vm.sp -= inst.b;
+                const msg = consts[inst.a].string_t;
+                vm.push(.{ .err = .{ .msg = msg, .unbound = false } });
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .make_list => {
+                const n: usize = insts[pc].a;
+                var failed: ?StackVal = null;
+                for (0..n) |i| {
+                    const sv = stack[vm.sp - n + i];
+                    if (sv == .err and failed == null) failed = sv;
+                }
+                if (failed) |f| {
+                    vm.sp -= n;
+                    vm.push(f);
+                    pc += 1;
+                    continue :sw insts[pc].op;
+                }
+                const items = vm.ctx.alloc.alloc(Value, n) catch {
+                    vm.sp -= n;
+                    vm.push(errOf("out of memory"));
+                    pc += 1;
+                    continue :sw insts[pc].op;
+                };
+                for (0..n) |i| items[i] = stack[vm.sp - n + i].val;
+                vm.sp -= n;
+                vm.push(.{ .val = .{ .list_t = items } });
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .make_map => {
+                const n: usize = insts[pc].a;
+                var failed: ?StackVal = null;
+                var bad_key = false;
+                for (0..n) |i| {
+                    const k = stack[vm.sp - 2 * n + 2 * i];
+                    const v = stack[vm.sp - 2 * n + 2 * i + 1];
+                    if (failed == null) {
+                        if (k == .err) {
+                            failed = k;
+                        } else if (v == .err) {
+                            failed = v;
+                        } else switch (k.val) {
+                            .int_t, .uint_t, .bool_t, .string_t => {},
+                            else => bad_key = true,
                         }
                     }
-                    if (failed) |f| {
-                        vm.sp -= 2 * n;
-                        vm.push(f);
-                        pc += 1;
-                        continue;
-                    }
-                    if (bad_key) {
-                        vm.sp -= 2 * n;
-                        vm.pushErr("bad key type: map key must be int, uint, bool, or string", .{});
-                        pc += 1;
-                        continue;
-                    }
-                    const entries = vm.ctx.alloc.alloc(Map.Entry, n) catch {
-                        vm.sp -= 2 * n;
+                }
+                if (failed) |f| {
+                    vm.sp -= 2 * n;
+                    vm.push(f);
+                    pc += 1;
+                    continue :sw insts[pc].op;
+                }
+                if (bad_key) {
+                    vm.sp -= 2 * n;
+                    vm.pushErr("bad key type: map key must be int, uint, bool, or string", .{});
+                    pc += 1;
+                    continue :sw insts[pc].op;
+                }
+                const entries = vm.ctx.alloc.alloc(Map.Entry, n) catch {
+                    vm.sp -= 2 * n;
+                    vm.push(errOf("out of memory"));
+                    pc += 1;
+                    continue :sw insts[pc].op;
+                };
+                for (0..n) |i| {
+                    entries[i] = .{
+                        .key = stack[vm.sp - 2 * n + 2 * i].val,
+                        .value = stack[vm.sp - 2 * n + 2 * i + 1].val,
+                    };
+                }
+                vm.sp -= 2 * n;
+                const m = Map.init(vm.ctx.alloc, entries) catch |e| switch (e) {
+                    error.OutOfMemory => {
                         vm.push(errOf("out of memory"));
                         pc += 1;
-                        continue;
-                    };
-                    for (0..n) |i| {
-                        entries[i] = .{
-                            .key = vm.prog.stack[vm.sp - 2 * n + 2 * i].val,
-                            .value = vm.prog.stack[vm.sp - 2 * n + 2 * i + 1].val,
-                        };
-                    }
-                    vm.sp -= 2 * n;
-                    const m = Map.init(vm.ctx.alloc, entries) catch |e| switch (e) {
-                        error.OutOfMemory => {
-                            vm.push(errOf("out of memory"));
-                            pc += 1;
-                            continue;
-                        },
-                        error.RepeatedKey => {
-                            vm.pushErr("Failed with repeated key", .{});
-                            pc += 1;
-                            continue;
-                        },
-                    };
-                    vm.push(.{ .val = .{ .map_t = m } });
-                    pc += 1;
-                },
-                .ret => break,
-            }
-        }
-        const result = vm.pop();
-        switch (result) {
-            .val => |v| return v,
-            .err => |e| {
-                vm.ctx.err_msg = e.msg;
-                vm.ctx.unbound = e.unbound;
-                return error.Eval;
+                        continue :sw insts[pc].op;
+                    },
+                    error.RepeatedKey => {
+                        vm.pushErr("Failed with repeated key", .{});
+                        pc += 1;
+                        continue :sw insts[pc].op;
+                    },
+                };
+                vm.push(.{ .val = .{ .map_t = m } });
+                pc += 1;
+                continue :sw insts[pc].op;
             },
+            .ret => {},
         }
+        return vm.pop();
     }
 
-    fn mergeLogical(vm: *Vm, is_or: bool, lhs: StackVal, rhs: StackVal) ExecError!StackVal {
+    inline fn evalCmpValues(vm: *Vm, fid: stdlib.FnId, lhs: Value, rhs: Value) RunError!StackVal {
+        if (lhs == .int_t and rhs == .int_t) {
+            const x = lhs.int_t;
+            const y = rhs.int_t;
+            const res = switch (fid) {
+                .eq => x == y,
+                .ne => x != y,
+                .lt => x < y,
+                .le => x <= y,
+                .gt => x > y,
+                .ge => x >= y,
+                else => unreachable,
+            };
+            return .{ .val = .{ .bool_t = res } };
+        }
+        if (fid == .eq) return .{ .val = .{ .bool_t = Value.eql(lhs, rhs) } };
+        if (fid == .ne) return .{ .val = .{ .bool_t = !Value.eql(lhs, rhs) } };
+        const result = stdlib.call(&vm.ctx, fid, &.{ lhs, rhs }) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Eval => return .{ .err = .{ .msg = vm.ctx.err_msg, .unbound = vm.ctx.unbound } },
+        };
+        return .{ .val = result };
+    }
+
+    fn callStdlibSlow(vm: *Vm, fid: stdlib.FnId, arity: usize) RunError!void {
+        var failed: ?StackVal = null;
+        for (0..arity) |i| {
+            const sv = vm.prog.stack[vm.sp - arity + i];
+            if (sv == .err) {
+                if (failed == null) failed = sv;
+            } else {
+                vm.prog.args_buf[i] = sv.val;
+            }
+        }
+        vm.sp -= arity;
+        if (failed) |f| {
+            vm.push(f);
+            return;
+        }
+        const args = vm.prog.args_buf[0..arity];
+        const result = stdlib.call(&vm.ctx, fid, args) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Eval => {
+                vm.push(.{ .err = .{ .msg = vm.ctx.err_msg, .unbound = vm.ctx.unbound } });
+                return;
+            },
+        };
+        vm.push(.{ .val = result });
+    }
+
+    fn mergeLogical(vm: *Vm, is_or: bool, lhs: StackVal, rhs: StackVal) StackVal {
         const absorbing = is_or;
         if (rhs == .val and rhs.val == .bool_t and rhs.val.bool_t == absorbing) {
             return .{ .val = .{ .bool_t = absorbing } };
@@ -654,7 +925,7 @@ const Vm = struct {
         return .{ .val = .{ .bool_t = !absorbing } };
     }
 
-    fn doSelect(vm: *Vm, inst: Inst, operand: StackVal) ExecError!void {
+    fn doSelect(vm: *Vm, inst: Inst, operand: StackVal) void {
         const field = vm.prog.consts[inst.a].string_t;
         switch (operand) {
             .err => vm.push(operand),
@@ -682,7 +953,7 @@ const Vm = struct {
         }
     }
 
-    fn resolveQualified(vm: *Vm, inst: Inst, operand: StackVal) stdlib.Error!StackVal {
+    fn resolveQualified(vm: *Vm, inst: Inst, operand: StackVal) StackVal {
         switch (operand) {
             .err => |e| {
                 if (!e.unbound) return operand;
@@ -705,44 +976,11 @@ const Vm = struct {
         }
     }
 
-    fn doCall(vm: *Vm, inst: Inst) ExecError!void {
+    fn doCall(vm: *Vm, inst: Inst) RunError!void {
         const arity: usize = inst.b;
         const fid: stdlib.FnId = @fromBackingInt(@intCast(inst.a));
-        // Fast paths for the common operators: equality and int ordering.
+        // Fast paths for string functions and list membership.
         if (arity == 2) {
-            if (fid == .eq or fid == .ne) {
-                const b = vm.pop();
-                const a = vm.pop();
-                if (a == .err) {
-                    vm.push(a);
-                    return;
-                }
-                if (b == .err) {
-                    vm.push(b);
-                    return;
-                }
-                const eq = Value.eql(a.val, b.val);
-                vm.push(.{ .val = .{ .bool_t = if (fid == .eq) eq else !eq } });
-                return;
-            }
-            if ((fid == .lt or fid == .le or fid == .gt or fid == .ge) and
-                vm.prog.stack[vm.sp - 1] == .val and vm.prog.stack[vm.sp - 2] == .val and
-                vm.prog.stack[vm.sp - 1].val == .int_t and vm.prog.stack[vm.sp - 2].val == .int_t)
-            {
-                const y = vm.prog.stack[vm.sp - 1].val.int_t;
-                const x = vm.prog.stack[vm.sp - 2].val.int_t;
-                vm.sp -= 2;
-                const result = switch (fid) {
-                    .lt => x < y,
-                    .le => x <= y,
-                    .gt => x > y,
-                    .ge => x >= y,
-                    else => unreachable,
-                };
-                vm.push(.{ .val = .{ .bool_t = result } });
-                return;
-            }
-            // String function fast paths.
             if (fid == .contains or fid == .starts_with or fid == .ends_with) {
                 const b = vm.pop();
                 const a = vm.pop();
@@ -766,33 +1004,8 @@ const Vm = struct {
                     vm.push(.{ .val = .{ .bool_t = result } });
                     return;
                 }
-                // Non-string: fall through to the slow path for the proper
-                // error, with operands restored.
                 vm.push(a);
                 vm.push(b);
-            } else if (fid == .size and vm.sp >= 1 and vm.prog.stack[vm.sp - 1] == .val) {
-                const v = vm.prog.stack[vm.sp - 1].val;
-                const n: ?i64 = switch (v) {
-                    .list_t => |l| @intCast(l.len),
-                    .bytes_t => |s| @intCast(s.len),
-                    .string_t => |s| blk: {
-                        // Code point count.
-                        var count: i64 = 0;
-                        var i: usize = 0;
-                        while (i < s.len) {
-                            const l = std.unicode.utf8ByteSequenceLength(s[i]) catch break :blk null;
-                            i += l;
-                            count += 1;
-                        }
-                        break :blk count;
-                    },
-                    else => null,
-                };
-                if (n) |count| {
-                    vm.sp -= 1;
-                    vm.push(.{ .val = .{ .int_t = count } });
-                    return;
-                }
             } else if (fid == .in and vm.prog.stack[vm.sp - 1] == .val and vm.prog.stack[vm.sp - 2] == .val) {
                 // List membership fast path.
                 const container = vm.prog.stack[vm.sp - 1].val;
@@ -811,36 +1024,14 @@ const Vm = struct {
                 }
             }
         }
-        var failed: ?StackVal = null;
-        for (0..arity) |i| {
-            const sv = vm.prog.stack[vm.sp - arity + i];
-            if (sv == .err) {
-                if (failed == null) failed = sv;
-            } else {
-                vm.prog.args_buf[i] = sv.val;
-            }
-        }
-        vm.sp -= arity;
-        if (failed) |f| {
-            vm.push(f);
-            return;
-        }
-        const args = vm.prog.args_buf[0..arity];
-        const result = stdlib.call(&vm.ctx, fid, args) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Eval => {
-                vm.push(.{ .err = .{ .msg = vm.ctx.err_msg, .unbound = vm.ctx.unbound } });
-                return;
-            },
-        };
-        vm.push(.{ .val = result });
+        try vm.callStdlibSlow(fid, arity);
     }
 
     /// Invoke a host-provided function. Error-argument propagation and
     /// error-value semantics mirror the standard call path: host errors
     /// (error.Eval via ctx.fail/noOverloadNamed) become absorbable error
     /// values.
-    fn doHostCall(vm: *Vm, inst: Inst) ExecError!void {
+    fn doHostCall(vm: *Vm, inst: Inst) RunError!void {
         const arity: usize = inst.b;
         var failed: ?StackVal = null;
         for (0..arity) |i| {
@@ -867,7 +1058,7 @@ const Vm = struct {
         vm.push(.{ .val = result });
     }
 
-    fn doMacro(vm: *Vm, inst: Inst) ExecError!void {
+    fn doMacro(vm: *Vm, inst: Inst) RunError!void {
         const info = vm.prog.macros[inst.a];
         const range_val = vm.pop();
         const range: []const Value = switch (range_val) {
@@ -1016,17 +1207,29 @@ const Vm = struct {
         }
     }
 
-    /// Run a sub-program leaving its single result value. An error result
-    /// is returned as an error *value* so the macro's error-absorption
-    /// rules can apply. Budget/cancel aborts are host-level control flow,
-    /// not CEL error values: they propagate out of the whole run (the
-    /// `else` arm, together with OutOfMemory).
-    fn subrun(vm: *Vm, start: u32, end: u32) ExecError!StackVal {
-        const result = vm.exec(start, end) catch |e| switch (e) {
-            error.Eval => return .{ .err = .{ .msg = vm.ctx.err_msg, .unbound = vm.ctx.unbound } },
-            else => return e,
-        };
-        return .{ .val = result };
+    /// Run a sub-program leaving its single result value. Fast-paths
+    /// single-instruction fused comparisons (`cmp_local_const` /
+    /// `cmp_local_local`) without entering `execStackVal`.
+    inline fn subrun(vm: *Vm, start: u32, end: u32) RunError!StackVal {
+        if (end - start == 2) {
+            const first = vm.prog.insts[start];
+            if (first.op == .cmp_local_const or first.op == .cmp_local_local) {
+                if (vm.limited) {
+                    if (vm.max_steps) |max| {
+                        vm.steps += 2;
+                        if (vm.steps > max) return error.BudgetExceeded;
+                    }
+                    if (vm.cancel) |c| {
+                        if (c.isCanceled()) return error.Canceled;
+                    }
+                }
+                const lhs = vm.prog.locals[first.a];
+                const rhs = if (first.op == .cmp_local_const) vm.prog.consts[first.b] else vm.prog.locals[first.b];
+                const fid: stdlib.FnId = @fromBackingInt(@intCast(first.c));
+                return vm.evalCmpValues(fid, lhs, rhs);
+            }
+        }
+        return vm.execStackVal(start, end);
     }
 };
 
@@ -1284,6 +1487,21 @@ pub const Compiler = struct {
                         // Invalid pattern: fall through to the runtime path.
                     }
                 }
+                if (kids.len == 2 and (fid == .eq or fid == .ne or fid == .lt or fid == .le or fid == .gt or fid == .ge)) {
+                    if (c.localSlotOf(kids[0])) |lhs_slot| {
+                        if (c.localSlotOf(kids[1])) |rhs_slot| {
+                            try c.emit(.{ .op = .cmp_local_local, .a = lhs_slot, .b = rhs_slot, .c = @backingInt(fid) });
+                            c.pushDepth();
+                            return;
+                        }
+                        if (try c.tryFold(kids[1])) |rhs_val| {
+                            const cidx = try c.addConst(rhs_val);
+                            try c.emit(.{ .op = .cmp_local_const, .a = lhs_slot, .b = cidx, .c = @backingInt(fid) });
+                            c.pushDepth();
+                            return;
+                        }
+                    }
+                }
                 for (kids) |k| try c.emitNode(k);
                 c.popDepth(kids.len);
                 if (kids.len > c.max_arity) c.max_arity = kids.len;
@@ -1304,7 +1522,26 @@ pub const Compiler = struct {
                     c.pushDepth();
                     return;
                 }
-                try c.emit(.{ .op = .call, .a = @backingInt(fid), .b = @intCast(kids.len) });
+                const specialized: ?Op = if (kids.len == 2) switch (fid) {
+                    .add => .add_op,
+                    .sub => .sub_op,
+                    .mul => .mul_op,
+                    .div => .div_op,
+                    .rem => .rem_op,
+                    .eq => .eq_op,
+                    .ne => .ne_op,
+                    .lt => .lt_op,
+                    .le => .le_op,
+                    .gt => .gt_op,
+                    .ge => .ge_op,
+                    .index => .index_op,
+                    else => null,
+                } else if (kids.len == 1 and fid == .size) .size_op else null;
+                if (specialized) |sop| {
+                    try c.emit(.{ .op = sop });
+                } else {
+                    try c.emit(.{ .op = .call, .a = @backingInt(fid), .b = @intCast(kids.len) });
+                }
                 c.pushDepth();
             },
 
@@ -1378,6 +1615,19 @@ pub const Compiler = struct {
     fn constStringOf(c: *Compiler, node: ast.NodeIndex) ?[]const u8 {
         const n = c.tree.nodes[node];
         if (n.kind == .string) return n.payload.str;
+        return null;
+    }
+
+    fn localSlotOf(c: *Compiler, node: ast.NodeIndex) ?u32 {
+        const n = c.tree.nodes[node];
+        if (n.kind != .ident or n.flags.abs) return null;
+        var i = c.scope.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, c.scope.items[i].name, n.payload.str)) {
+                return c.scope.items[i].slot;
+            }
+        }
         return null;
     }
 
@@ -1705,6 +1955,31 @@ const tests = struct {
         try testing.expect((try evalOpts("nosuch(1)", &.{}, .{ .host = &host })) == null);
         // Without registration, `twice` is unbound too.
         try testing.expect((try evalOpts("twice(21)", &.{}, .{})) == null);
+    }
+
+    test "vm specialized opcodes and fused local comparisons" {
+        const items = [_]Value{ .{ .int_t = 1 }, .{ .int_t = 2 }, .{ .int_t = 3 } };
+        const mixed = [_]Value{ .{ .int_t = 1 }, .{ .double_t = 2.0 }, .{ .uint_t = 3 } };
+        const vars = [_]Binding{
+            .{ .name = "items", .value = .{ .list_t = &items } },
+            .{ .name = "mixed", .value = .{ .list_t = &mixed } },
+            .{ .name = "x", .value = .{ .int_t = 10 } },
+            .{ .name = "y", .value = .{ .int_t = 3 } },
+            .{ .name = "s", .value = .{ .string_t = "héllo" } },
+        };
+        try check("(x + y * 2 - 4) / 3 == 4", "true", &vars);
+        try check("x % y == 1", "true", &vars);
+        try check("items[0] + items[2] == 4", "true", &vars);
+        try check("size(items) == 3 && size(s) == 5 && size(b'abc') == 3", "true", &vars);
+        // Fused cmp_local_const and cmp_local_local with heterogeneous elements.
+        try check("mixed.all(v, v > 0)", "true", &vars);
+        try check("mixed.exists(v, v == 2)", "true", &vars);
+        try check("items.all(a, mixed.exists(b, a == b))", "true", &vars);
+        // Error fallbacks through specialized opcodes.
+        try testing.expect((try evalToDisplay("x / 0", &vars)) == null);
+        try testing.expect((try evalToDisplay("x % 0", &vars)) == null);
+        try testing.expect((try evalToDisplay("items[99]", &vars)) == null);
+        try testing.expect((try evalToDisplay("items[-1]", &vars)) == null);
     }
 
     test "vm run budget and cancellation" {
