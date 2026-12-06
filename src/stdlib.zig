@@ -624,13 +624,25 @@ fn index(c: *Ctx, args: []const Value) Error!Value {
 fn size(c: *Ctx, args: []const Value) Error!Value {
     switch (args[0]) {
         .string_t => |s| {
-            var n: i64 = 0;
+            // SIMD ASCII fast path: any 16-byte chunk with all high bits clear
+            // is guaranteed valid UTF-8 with 1 code point per byte.
             var i: usize = 0;
+            const V = @Vector(16, u8);
+            while (i + 16 <= s.len) : (i += 16) {
+                const chunk: V = s[i..][0..16].*;
+                if (@reduce(.Or, chunk) >= 0x80) break;
+            }
+            var n: i64 = @intCast(i);
             while (i < s.len) {
-                const l = std.unicode.utf8ByteSequenceLength(s[i]) catch {
-                    return c.fail("invalid UTF-8 in string", .{});
-                };
-                i += l;
+                const b = s[i];
+                if (b < 0x80) {
+                    i += 1;
+                } else {
+                    const l = std.unicode.utf8ByteSequenceLength(b) catch {
+                        return c.fail("invalid UTF-8 in string", .{});
+                    };
+                    i += l;
+                }
                 n += 1;
             }
             return .{ .int_t = n };

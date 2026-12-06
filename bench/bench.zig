@@ -28,12 +28,19 @@ const Case = struct {
 fn makeBindings(a: std.mem.Allocator) ![]Binding {
     const items = try a.alloc(Value, 10);
     for (items, 0..) |*v, i| v.* = .{ .int_t = @intCast(i + 1) };
+    const items100 = try a.alloc(Value, 100);
+    for (items100, 0..) |*v, i| v.* = .{ .int_t = @intCast(i + 1) };
+    const words = try a.alloc(Value, 16);
+    for (words) |*w| w.* = .{ .string_t = "segment" };
+    const long_buf = try a.alloc(u8, 256);
+    @memset(long_buf, 'a');
+    @memcpy(long_buf[240..246], "needle");
     const payload_entries = try a.alloc(value_mod.Map.Entry, 3);
     payload_entries[0] = .{ .key = .{ .string_t = "user" }, .value = .{ .string_t = "alice" } };
     payload_entries[1] = .{ .key = .{ .string_t = "roles" }, .value = .{ .list_t = items } };
     payload_entries[2] = .{ .key = .{ .string_t = "count" }, .value = .{ .int_t = 42 } };
     const payload = try value_mod.Map.init(a, payload_entries);
-    const bindings = try a.alloc(Binding, 9);
+    const bindings = try a.alloc(Binding, 12);
     bindings[0] = .{ .name = "x", .value = .{ .int_t = 42 } };
     bindings[1] = .{ .name = "y", .value = .{ .int_t = 17 } };
     bindings[2] = .{ .name = "name", .value = .{ .string_t = "prefix-middle-suffix" } };
@@ -48,6 +55,9 @@ fn makeBindings(a: std.mem.Allocator) ![]Binding {
             .string_t = "/api/v2/projects/alpha-01/regions/us-west1/services/payments-gateway/instances/node-042/health/status/checks/deep/path/segment?trace=abcdef0123456789abcdef0123456789&env=prod-cluster-99",
         },
     };
+    bindings[9] = .{ .name = "items100", .value = .{ .list_t = items100 } };
+    bindings[10] = .{ .name = "long_str", .value = .{ .string_t = long_buf } };
+    bindings[11] = .{ .name = "words", .value = .{ .list_t = words } };
     return bindings;
 }
 
@@ -79,6 +89,11 @@ const cases = [_]Case{
     .{ .name = "regex_long_anchored", .expr = "long_url.matches('^/[a-z0-9/_-]+\\\\?trace=[0-9a-f]+&env=[a-z0-9-]+$')" },
     .{ .name = "regex_long_unanchored", .expr = "long_url.matches('env=prod-[a-z]+-[0-9]+')" },
     .{ .name = "regex_literal", .expr = "long_url.matches('payments-gateway')" },
+    .{ .name = "ext_format_float", .expr = "'user=%s score=%.2f id=%d'.format([name, 1.5, x]) != ''", .ext = .{ .strings = true } },
+    .{ .name = "ext_indexof_long", .expr = "long_str.charAt(0) == 'a' && long_str.indexOf('needle') > 0", .ext = .{ .strings = true } },
+    .{ .name = "ext_size_long_str", .expr = "size(long_str) == 256" },
+    .{ .name = "ext_greatest_100", .expr = "math.greatest(items100) == 100", .ext = .{ .math = true } },
+    .{ .name = "ext_join_words", .expr = "words.join(',') != ''", .ext = .{ .strings = true } },
 };
 
 /// Counting allocator: tracks allocation count and bytes.
