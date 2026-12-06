@@ -33,7 +33,7 @@ fn makeBindings(a: std.mem.Allocator) ![]Binding {
     payload_entries[1] = .{ .key = .{ .string_t = "roles" }, .value = .{ .list_t = items } };
     payload_entries[2] = .{ .key = .{ .string_t = "count" }, .value = .{ .int_t = 42 } };
     const payload = try value_mod.Map.init(a, payload_entries);
-    const bindings = try a.alloc(Binding, 8);
+    const bindings = try a.alloc(Binding, 9);
     bindings[0] = .{ .name = "x", .value = .{ .int_t = 42 } };
     bindings[1] = .{ .name = "y", .value = .{ .int_t = 17 } };
     bindings[2] = .{ .name = "name", .value = .{ .string_t = "prefix-middle-suffix" } };
@@ -42,6 +42,12 @@ fn makeBindings(a: std.mem.Allocator) ![]Binding {
     bindings[5] = .{ .name = "payload", .value = .{ .map_t = payload } };
     bindings[6] = .{ .name = "a", .value = .{ .int_t = 100 } };
     bindings[7] = .{ .name = "b", .value = .{ .int_t = 7 } };
+    bindings[8] = .{
+        .name = "long_url",
+        .value = .{
+            .string_t = "/api/v2/projects/alpha-01/regions/us-west1/services/payments-gateway/instances/node-042/health/status/checks/deep/path/segment?trace=abcdef0123456789abcdef0123456789&env=prod-cluster-99",
+        },
+    };
     return bindings;
 }
 
@@ -70,6 +76,9 @@ const cases = [_]Case{
     .{ .name = "string_charat_indexof", .expr = "name.charAt(0) == 'p' && name.indexOf('middle') > 0", .ext = .{ .strings = true } },
     .{ .name = "string_format", .expr = "'value: %d %.2f %s'.format([x, 1.5, name]) != ''", .ext = .{ .strings = true } },
     .{ .name = "string_split_join", .expr = "name.split('-').size() == 3 && ['a', 'b'].join(',') == 'a,b'", .ext = .{ .strings = true } },
+    .{ .name = "regex_long_anchored", .expr = "long_url.matches('^/[a-z0-9/_-]+\\\\?trace=[0-9a-f]+&env=[a-z0-9-]+$')" },
+    .{ .name = "regex_long_unanchored", .expr = "long_url.matches('env=prod-[a-z]+-[0-9]+')" },
+    .{ .name = "regex_literal", .expr = "long_url.matches('payments-gateway')" },
 };
 
 /// Counting allocator: tracks allocation count and bytes.
