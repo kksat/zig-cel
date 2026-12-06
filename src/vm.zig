@@ -153,6 +153,17 @@ pub const Op = enum(u8) {
     macro_filter,
     macro_map,
     macro_map3,
+    /// Fused `xs.map(x, T).filter(y, P)`: single sub-program using `set_local`.
+    macro_map_filter,
+    /// Fused `size(xs.filter(x, P))` / `size(xs.map(x, T).filter(y, P))`: counts matches, zero alloc.
+    macro_count,
+    /// a: local slot, b: error target (`.ret`). Pops value; on error re-pushes
+    /// and jumps to `b`, else stores into `locals[a]`.
+    set_local,
+    /// a: skip target (`.ret`). Pops bool; on `true` falls through to transform,
+    /// on `false` sets `vm.filter_skip = true` and jumps to `a`, on error/non-bool
+    /// pushes the error and jumps to `a`.
+    filter_check,
     /// a: const index (pre-formatted message), b: arity to pop. Pushes an
     /// error value.
     fail,
@@ -186,6 +197,7 @@ pub const StackVal = union(enum) {
 
 const MacroInfo = struct {
     var_slot: u32,
+    var_slot2: u32 = 0,
     pred_start: u32,
     pred_end: u32,
     transform_start: u32 = 0,
@@ -299,6 +311,7 @@ const Vm = struct {
     container: []const u8,
     /// Bitmask of lazily resolved variables (for indices 0..63).
     resolved_mask: u64 = 0,
+    filter_skip: bool = false,
     /// Run limits (RunOptions); enforced at exec entry (see exec docs).
     limited: bool = false,
     steps: u64 = 0,
@@ -791,9 +804,50 @@ const Vm = struct {
                 pc += 1;
                 continue :sw insts[pc].op;
             },
-            .macro_all, .macro_exists, .macro_exists_one, .macro_filter, .macro_map, .macro_map3 => {
+            .macro_all, .macro_exists, .macro_exists_one, .macro_filter, .macro_map, .macro_map3, .macro_map_filter, .macro_count => {
                 try vm.doMacro(insts[pc]);
                 pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .set_local => {
+                const inst = insts[pc];
+                const sv = vm.pop();
+                switch (sv) {
+                    .val => |v| {
+                        locals[inst.a] = v;
+                        pc += 1;
+                    },
+                    .err => {
+                        vm.push(sv);
+                        pc = inst.b;
+                    },
+                }
+                continue :sw insts[pc].op;
+            },
+            .filter_check => {
+                const inst = insts[pc];
+                const sv = vm.pop();
+                switch (sv) {
+                    .val => |v| {
+                        if (v == .bool_t) {
+                            if (v.bool_t) {
+                                pc += 1;
+                            } else {
+                                vm.filter_skip = true;
+                                vm.push(.{ .val = .{ .null_t = {} } });
+                                pc = inst.a;
+                            }
+                        } else {
+                            _ = vm.ctx.noOverload(.macro_map, &.{v}) catch {};
+                            vm.pushCtxError();
+                            pc = inst.a;
+                        }
+                    },
+                    .err => {
+                        vm.push(sv);
+                        pc = inst.a;
+                    },
+                }
                 continue :sw insts[pc].op;
             },
             .fail => {
@@ -1125,31 +1179,29 @@ const Vm = struct {
     fn doMacro(vm: *Vm, inst: Inst) RunError!void {
         const info = vm.prog.macros[inst.a];
         const range_val = vm.pop();
-        const range: []const Value = switch (range_val) {
+        switch (range_val) {
             .err => {
                 vm.push(range_val);
                 return;
             },
             .val => |v| switch (v) {
-                .list_t => |l| l,
-                .map_t => |m| blk: {
-                    const keys = vm.ctx.alloc.alloc(Value, m.entries.len) catch return error.OutOfMemory;
-                    for (m.entries, 0..) |entry, i| keys[i] = entry.key;
-                    break :blk keys;
-                },
+                .list_t => |l| return vm.doMacroSlice(inst.op, info, Value, l),
+                .map_t => |m| return vm.doMacroSlice(inst.op, info, Map.Entry, m.entries),
                 else => {
                     vm.pushErr("no_matching_overload: cannot range over {s}", .{v.typeOf().name()});
                     return;
                 },
             },
-        };
+        }
+    }
 
-        switch (inst.op) {
+    fn doMacroSlice(vm: *Vm, op: Op, info: MacroInfo, comptime Elem: type, slice: []const Elem) RunError!void {
+        switch (op) {
             .macro_all, .macro_exists => {
-                const is_all = inst.op == .macro_all;
+                const is_all = op == .macro_all;
                 var saw_error: ?StackVal = null;
-                for (range) |item| {
-                    vm.prog.locals[info.var_slot] = item;
+                for (slice) |elem| {
+                    vm.prog.locals[info.var_slot] = if (Elem == Value) elem else elem.key;
                     const p = try vm.subrun(info.pred_start, info.pred_end);
                     switch (p) {
                         .val => |v| {
@@ -1175,8 +1227,8 @@ const Vm = struct {
             },
             .macro_exists_one => {
                 var count: usize = 0;
-                for (range) |item| {
-                    vm.prog.locals[info.var_slot] = item;
+                for (slice) |elem| {
+                    vm.prog.locals[info.var_slot] = if (Elem == Value) elem else elem.key;
                     const p = try vm.subrun(info.pred_start, info.pred_end);
                     switch (p) {
                         .val => |v| {
@@ -1196,11 +1248,10 @@ const Vm = struct {
                 vm.push(.{ .val = .{ .bool_t = count == 1 } });
             },
             .macro_filter => {
-                // At most range.len elements survive; the over-allocation
-                // lives in the run arena, so no shrink-copy is needed.
-                const items = vm.ctx.alloc.alloc(Value, range.len) catch return error.OutOfMemory;
+                const items = vm.ctx.alloc.alloc(Value, slice.len) catch return error.OutOfMemory;
                 var n: usize = 0;
-                for (range) |item| {
+                for (slice) |elem| {
+                    const item = if (Elem == Value) elem else elem.key;
                     vm.prog.locals[info.var_slot] = item;
                     const p = try vm.subrun(info.pred_start, info.pred_end);
                     switch (p) {
@@ -1223,37 +1274,12 @@ const Vm = struct {
                 }
                 vm.push(.{ .val = .{ .list_t = items[0..n] } });
             },
-            .macro_map, .macro_map3 => {
-                // The two-argument map uses the "predicate" range as the
-                // transform; the three-argument form filters first. At most
-                // range.len results; the over-allocation lives in the run
-                // arena.
-                const out = vm.ctx.alloc.alloc(Value, range.len) catch return error.OutOfMemory;
+            .macro_map => {
+                const out = vm.ctx.alloc.alloc(Value, slice.len) catch return error.OutOfMemory;
                 var n: usize = 0;
-                // The two-argument map uses the "predicate" range as the
-                // transform; the three-argument form filters first.
-                const t_start = if (inst.op == .macro_map3) info.transform_start else info.pred_start;
-                const t_end = if (inst.op == .macro_map3) info.transform_end else info.pred_end;
-                for (range) |item| {
-                    vm.prog.locals[info.var_slot] = item;
-                    if (inst.op == .macro_map3) {
-                        const p = try vm.subrun(info.pred_start, info.pred_end);
-                        switch (p) {
-                            .val => |v| {
-                                if (v != .bool_t) {
-                                    _ = vm.ctx.noOverload(.macro_map, &.{v}) catch {};
-                                    vm.pushCtxError();
-                                    return;
-                                }
-                                if (!v.bool_t) continue;
-                            },
-                            .err => {
-                                vm.push(p);
-                                return;
-                            },
-                        }
-                    }
-                    const t = try vm.subrun(t_start, t_end);
+                for (slice) |elem| {
+                    vm.prog.locals[info.var_slot] = if (Elem == Value) elem else elem.key;
+                    const t = try vm.subrun(info.pred_start, info.pred_end);
                     switch (t) {
                         .val => |v| {
                             out[n] = v;
@@ -1266,6 +1292,77 @@ const Vm = struct {
                     }
                 }
                 vm.push(.{ .val = .{ .list_t = out[0..n] } });
+            },
+            .macro_map3 => {
+                // Single fused sub-program `[pred, filter_check(ret), transform, ret]`.
+                const out = vm.ctx.alloc.alloc(Value, slice.len) catch return error.OutOfMemory;
+                var n: usize = 0;
+                for (slice) |elem| {
+                    vm.prog.locals[info.var_slot] = if (Elem == Value) elem else elem.key;
+                    vm.filter_skip = false;
+                    const t = try vm.subrun(info.pred_start, info.pred_end);
+                    if (vm.filter_skip) continue;
+                    switch (t) {
+                        .val => |v| {
+                            out[n] = v;
+                            n += 1;
+                        },
+                        .err => {
+                            vm.push(t);
+                            return;
+                        },
+                    }
+                }
+                vm.push(.{ .val = .{ .list_t = out[0..n] } });
+            },
+            .macro_map_filter => {
+                // Single fused sub-program `[transform, set_local(slot2, ret), pred, ret]`.
+                const out = vm.ctx.alloc.alloc(Value, slice.len) catch return error.OutOfMemory;
+                var n: usize = 0;
+                for (slice) |elem| {
+                    vm.prog.locals[info.var_slot] = if (Elem == Value) elem else elem.key;
+                    const p = try vm.subrun(info.pred_start, info.pred_end);
+                    switch (p) {
+                        .val => |v| {
+                            if (v != .bool_t) {
+                                _ = vm.ctx.noOverload(.macro_filter, &.{v}) catch {};
+                                vm.pushCtxError();
+                                return;
+                            }
+                            if (v.bool_t) {
+                                out[n] = vm.prog.locals[info.var_slot2];
+                                n += 1;
+                            }
+                        },
+                        .err => {
+                            vm.push(p);
+                            return;
+                        },
+                    }
+                }
+                vm.push(.{ .val = .{ .list_t = out[0..n] } });
+            },
+            .macro_count => {
+                var n: i64 = 0;
+                for (slice) |elem| {
+                    vm.prog.locals[info.var_slot] = if (Elem == Value) elem else elem.key;
+                    const p = try vm.subrun(info.pred_start, info.pred_end);
+                    switch (p) {
+                        .val => |v| {
+                            if (v != .bool_t) {
+                                _ = vm.ctx.noOverload(.macro_filter, &.{v}) catch {};
+                                vm.pushCtxError();
+                                return;
+                            }
+                            if (v.bool_t) n += 1;
+                        },
+                        .err => {
+                            vm.push(p);
+                            return;
+                        },
+                    }
+                }
+                vm.push(.{ .val = .{ .int_t = n } });
             },
             else => unreachable,
         }
@@ -1332,10 +1429,21 @@ pub const Compiler = struct {
     stack_depth: usize = 0,
     max_arity: usize = 0,
     fold_ctx: stdlib.Ctx,
+    in_fold: bool = false,
 
     /// Compile an AST into a heap-allocated Program (call `deinit` on the
     /// program when done). `alloc` must outlive the program.
     pub fn compile(alloc: std.mem.Allocator, tree: ast.Ast, options: CompileOptions) Error!*Program {
+        return compileRoot(alloc, tree, tree.root, options, false);
+    }
+
+    fn compileRoot(
+        alloc: std.mem.Allocator,
+        tree: ast.Ast,
+        root: ast.NodeIndex,
+        options: CompileOptions,
+        in_fold: bool,
+    ) Error!*Program {
         var comp = Compiler{
             .alloc = alloc,
             .tree = tree,
@@ -1350,8 +1458,10 @@ pub const Compiler = struct {
             .regexes = .empty,
             .scope = .empty,
             .fold_ctx = stdlib.Ctx.init(alloc),
+            .in_fold = in_fold,
         };
-        try comp.emitNode(tree.root);
+        comp.fold_ctx.ext = options.ext;
+        try comp.emitNode(root);
         try comp.emit(.{ .op = .ret });
         return comp.finish();
     }
@@ -1474,7 +1584,86 @@ pub const Compiler = struct {
                 const fid: stdlib.FnId = if (n.kind == .neg) .neg else .not;
                 return stdlib.call(&c.fold_ctx, fid, &.{v}) catch null;
             },
+            .select => {
+                const operand = c.tree.children(node)[0];
+                const v = (try c.tryFold(operand)) orelse return null;
+                if (v != .map_t) return null;
+                const key = Value{ .string_t = n.payload.str };
+                if (n.flags.test_only) return .{ .bool_t = v.map_t.has(key) };
+                return v.map_t.get(key);
+            },
+            .and_, .or_ => {
+                const kids = c.tree.children(node);
+                const absorbing = n.kind == .or_;
+                const lhs = (try c.tryFold(kids[0])) orelse return null;
+                if (lhs != .bool_t) return null;
+                if (lhs.bool_t == absorbing) return .{ .bool_t = absorbing };
+                const rhs = (try c.tryFold(kids[1])) orelse return null;
+                if (rhs != .bool_t) return null;
+                return rhs;
+            },
+            .ternary => {
+                const kids = c.tree.children(node);
+                const cond = (try c.tryFold(kids[0])) orelse return null;
+                if (cond != .bool_t) return null;
+                return try c.tryFold(if (cond.bool_t) kids[1] else kids[2]);
+            },
+            .macro => {
+                if (c.in_fold) return null;
+                var bound: [16][]const u8 = undefined;
+                if (!c.isClosedPure(node, bound[0..0])) return null;
+                const sub = Compiler.compileRoot(c.alloc, c.tree, node, c.options, true) catch return null;
+                defer sub.deinit(c.alloc);
+                const res = sub.run(c.alloc, &.{}, "", .{ .max_steps = 4096 }) catch return null;
+                return switch (res) {
+                    .value => |v| v,
+                    .err => null,
+                };
+            },
             else => return null,
+        }
+    }
+
+    /// True when `node` contains no free variables, no host calls, and no
+    /// unknown functions, so it can be folded safely at compile time.
+    fn isClosedPure(c: *Compiler, node: ast.NodeIndex, bound: []const []const u8) bool {
+        const n = c.tree.nodes[node];
+        switch (n.kind) {
+            .int, .uint, .double, .string, .bytes, .bool_, .null_ => return true,
+            .ident => {
+                if (n.flags.abs) return false;
+                for (bound) |b| {
+                    if (std.mem.eql(u8, b, n.payload.str)) return true;
+                }
+                return false;
+            },
+            .call => {
+                const fid = stdlib.fnIdFromName(n.payload.str);
+                if (fid == .unknown or fid == .matches) return false;
+                for (c.tree.children(node)) |k| {
+                    if (!c.isClosedPure(k, bound)) return false;
+                }
+                return true;
+            },
+            .macro => {
+                const kids = c.tree.children(node);
+                if (!c.isClosedPure(kids[1], bound)) return false;
+                if (bound.len >= 16) return false;
+                var next_bound: [16][]const u8 = undefined;
+                @memcpy(next_bound[0..bound.len], bound);
+                next_bound[bound.len] = c.tree.nodes[kids[0]].payload.str;
+                const nb = next_bound[0 .. bound.len + 1];
+                if (!c.isClosedPure(kids[2], nb)) return false;
+                if (kids.len > 3 and !c.isClosedPure(kids[3], nb)) return false;
+                return true;
+            },
+            .struct_ => return false,
+            else => {
+                for (c.tree.children(node)) |k| {
+                    if (!c.isClosedPure(k, bound)) return false;
+                }
+                return true;
+            },
         }
     }
 
@@ -1548,6 +1737,32 @@ pub const Compiler = struct {
                         try c.emitNode(kids[0]);
                         try c.emit(.{ .op = .index_const_str, .a = key_idx });
                         return;
+                    }
+                }
+                // Fuse `size(xs.filter(x, P))` and `size(xs.map(x, T).filter(y, P))`
+                // into zero-allocation counting comprehensions.
+                if (fid == .size and kids.len == 1) {
+                    const arg = c.tree.nodes[kids[0]];
+                    if (arg.kind == .macro and arg.payload.macro == .filter) {
+                        try c.emitCountMacro(kids[0]);
+                        return;
+                    }
+                }
+                // Unbox `math.@max([a, b, ...])` / `math.@min([a, b, ...])`
+                // emitted by `math.greatest`/`math.least` to avoid allocating
+                // a throwaway list per evaluation.
+                if ((fid == .math_max or fid == .math_min) and kids.len == 1) {
+                    const arg_node = c.tree.nodes[kids[0]];
+                    if (arg_node.kind == .list) {
+                        const elems = c.tree.children(kids[0]);
+                        if (elems.len >= 2) {
+                            for (elems) |e| try c.emitNode(e);
+                            c.popDepth(elems.len);
+                            if (elems.len > c.max_arity) c.max_arity = elems.len;
+                            try c.emit(.{ .op = .call, .a = @backingInt(fid), .b = @intCast(elems.len) });
+                            c.pushDepth();
+                            return;
+                        }
                     }
                 }
                 if (fid == .matches and kids.len == 2) {
@@ -1746,6 +1961,32 @@ pub const Compiler = struct {
         const kids = c.tree.children(node);
         const var_name = c.tree.nodes[kids[0]].payload.str;
 
+        // Fuse `xs.filter(x, P).map(y, T)` into single-subrun `macro_map3`.
+        if (n.payload.macro == .map) {
+            const range_node = c.tree.nodes[kids[1]];
+            if (range_node.kind == .macro and range_node.payload.macro == .filter) {
+                const fkids = c.tree.children(kids[1]);
+                const fvar = c.tree.nodes[fkids[0]].payload.str;
+                try c.emitFilterMapMacro(fkids[1], fvar, fkids[2], var_name, kids[2]);
+                return;
+            }
+        }
+
+        // Fuse `xs.map(x, T).filter(y, P)` into single-subrun `macro_map_filter`.
+        if (n.payload.macro == .filter) {
+            const range_node = c.tree.nodes[kids[1]];
+            if (range_node.kind == .macro and range_node.payload.macro == .map) {
+                try c.emitMapFilterMacro(kids[1], var_name, kids[2], .macro_map_filter);
+                return;
+            }
+        }
+
+        // Three-arg `xs.map(x, P, T)` also uses the single-subrun fused form.
+        if (n.payload.macro == .map_filter) {
+            try c.emitFilterMapMacro(kids[1], var_name, kids[2], var_name, kids[3]);
+            return;
+        }
+
         // Range expression.
         try c.emitNode(kids[1]);
         c.popDepth(1);
@@ -1764,19 +2005,6 @@ pub const Compiler = struct {
         try c.emit(.{ .op = .ret });
         const pred_end = c.here();
 
-        var transform_start: u32 = 0;
-        var transform_end: u32 = 0;
-        if (kids.len > 3) {
-            const skip_t = c.here();
-            try c.emit(.{ .op = .jump, .a = 0 });
-            transform_start = c.here();
-            try c.emitNode(kids[3]);
-            try c.emit(.{ .op = .ret });
-            transform_end = c.here();
-            const after_t = c.here();
-            c.insts.items[skip_t].a = after_t;
-        }
-
         _ = c.scope.pop();
 
         const after = c.here();
@@ -1786,8 +2014,6 @@ pub const Compiler = struct {
             .var_slot = slot,
             .pred_start = pred_start,
             .pred_end = pred_end,
-            .transform_start = transform_start,
-            .transform_end = transform_end,
         });
         const macro_idx: u32 = @intCast(c.macros.items.len - 1);
         const op: Op = switch (n.payload.macro) {
@@ -1796,9 +2022,131 @@ pub const Compiler = struct {
             .exists_one => .macro_exists_one,
             .filter => .macro_filter,
             .map => .macro_map,
-            .map_filter => .macro_map3,
+            .map_filter => unreachable,
         };
         try c.emit(.{ .op = op, .a = macro_idx });
+        c.pushDepth();
+    }
+
+    fn emitFilterMapMacro(
+        c: *Compiler,
+        range_node: ast.NodeIndex,
+        pred_var: []const u8,
+        pred_node: ast.NodeIndex,
+        trans_var: []const u8,
+        trans_node: ast.NodeIndex,
+    ) Error!void {
+        try c.emitNode(range_node);
+        c.popDepth(1);
+        const skip = c.here();
+        try c.emit(.{ .op = .jump, .a = 0 });
+        const slot: u32 = @intCast(c.n_locals);
+        c.n_locals += 1;
+
+        const sub_start = c.here();
+        try c.scope.append(c.alloc, .{ .name = pred_var, .slot = slot });
+        try c.emitNode(pred_node);
+        c.popDepth(1);
+        _ = c.scope.pop();
+
+        const fc_pc = c.here();
+        try c.emit(.{ .op = .filter_check, .a = 0 });
+
+        try c.scope.append(c.alloc, .{ .name = trans_var, .slot = slot });
+        try c.emitNode(trans_node);
+        c.popDepth(1);
+        _ = c.scope.pop();
+
+        const ret_pc = c.here();
+        try c.emit(.{ .op = .ret });
+        const sub_end = c.here();
+        c.insts.items[fc_pc].a = ret_pc;
+        c.insts.items[skip].a = sub_end;
+
+        try c.macros.append(c.alloc, .{
+            .var_slot = slot,
+            .pred_start = sub_start,
+            .pred_end = sub_end,
+        });
+        try c.emit(.{ .op = .macro_map3, .a = @intCast(c.macros.items.len - 1) });
+        c.pushDepth();
+    }
+
+    fn emitCountMacro(c: *Compiler, filter_node: ast.NodeIndex) Error!void {
+        const fkids = c.tree.children(filter_node);
+        const fvar = c.tree.nodes[fkids[0]].payload.str;
+        const range_node = c.tree.nodes[fkids[1]];
+        if (range_node.kind == .macro and range_node.payload.macro == .map) {
+            try c.emitMapFilterMacro(fkids[1], fvar, fkids[2], .macro_count);
+            return;
+        }
+        try c.emitNode(fkids[1]);
+        c.popDepth(1);
+        const skip = c.here();
+        try c.emit(.{ .op = .jump, .a = 0 });
+        const slot: u32 = @intCast(c.n_locals);
+        c.n_locals += 1;
+        try c.scope.append(c.alloc, .{ .name = fvar, .slot = slot });
+        const pred_start = c.here();
+        try c.emitNode(fkids[2]);
+        try c.emit(.{ .op = .ret });
+        const pred_end = c.here();
+        _ = c.scope.pop();
+        const after = c.here();
+        c.insts.items[skip].a = after;
+        try c.macros.append(c.alloc, .{
+            .var_slot = slot,
+            .pred_start = pred_start,
+            .pred_end = pred_end,
+        });
+        try c.emit(.{ .op = .macro_count, .a = @intCast(c.macros.items.len - 1) });
+        c.pushDepth();
+    }
+
+    fn emitMapFilterMacro(
+        c: *Compiler,
+        map_node: ast.NodeIndex,
+        filter_var: []const u8,
+        filter_pred: ast.NodeIndex,
+        op: Op,
+    ) Error!void {
+        const mkids = c.tree.children(map_node);
+        const mvar = c.tree.nodes[mkids[0]].payload.str;
+        try c.emitNode(mkids[1]);
+        c.popDepth(1);
+        const skip = c.here();
+        try c.emit(.{ .op = .jump, .a = 0 });
+        const slot1: u32 = @intCast(c.n_locals);
+        const slot2: u32 = slot1 + 1;
+        c.n_locals += 2;
+
+        const sub_start = c.here();
+        try c.scope.append(c.alloc, .{ .name = mvar, .slot = slot1 });
+        try c.emitNode(mkids[2]);
+        c.popDepth(1);
+        _ = c.scope.pop();
+
+        const set_pc = c.here();
+        try c.emit(.{ .op = .set_local, .a = slot2, .b = 0 });
+
+        try c.scope.append(c.alloc, .{ .name = filter_var, .slot = slot2 });
+        try c.emitNode(filter_pred);
+        c.popDepth(1);
+        _ = c.scope.pop();
+
+        const ret_pc = c.here();
+        try c.emit(.{ .op = .ret });
+        const sub_end = c.here();
+        c.insts.items[set_pc].b = ret_pc;
+        c.insts.items[skip].a = sub_end;
+
+        try c.macros.append(c.alloc, .{
+            .var_slot = slot1,
+            .var_slot2 = slot2,
+            .pred_start = sub_start,
+            .pred_end = sub_end,
+        });
+        try c.emit(.{ .op = op, .a = @intCast(c.macros.items.len - 1) });
         c.pushDepth();
     }
 
@@ -2101,6 +2449,35 @@ const tests = struct {
         const mvars = [_]Binding{.{ .name = "m", .value = .{ .map_t = big } }};
         try check("m.k10 == 10 && m['k11'] == 11 && has(m.k9) && !has(m.nope)", "true", &mvars);
         try testing.expect((try evalToDisplay("m['nope']", &mvars)) == null);
+    }
+
+    test "vm comprehension fusion and constant macro folding" {
+        const items = [_]Value{ .{ .int_t = 1 }, .{ .int_t = 2 }, .{ .int_t = 3 }, .{ .int_t = 4 } };
+        const vars = [_]Binding{
+            .{ .name = "items", .value = .{ .list_t = &items } },
+            .{ .name = "x", .value = .{ .int_t = 100 } },
+        };
+        // filter().map() fusion, including shadowing of outer `x`.
+        try check("items.filter(x, x % 2 == 0).map(y, y + x)", "[102, 104]", &vars);
+        try check("items.filter(x, x > 1).map(x, x * 10)", "[20, 30, 40]", &vars);
+        // map().filter() fusion, including shadowing of outer `x`.
+        try check("items.map(x, x * 2).filter(y, y > 4)", "[6, 8]", &vars);
+        try check("items.map(v, v + 1).filter(y, y + x > 103)", "[4, 5]", &vars);
+        // Counting fusion: size(filter()) and size(map().filter()).
+        try check("items.filter(v, v > 1).size()", "3", &vars);
+        try check("items.map(v, v * 2).filter(y, y >= 4).size()", "3", &vars);
+        // Error propagation in fused comprehensions.
+        try testing.expect((try evalToDisplay("items.filter(v, v > 0).map(v, 1 / (v - 2))", &vars)) == null);
+        try testing.expect((try evalToDisplay("items.map(v, 1 / (v - 2)).filter(y, y > 0)", &vars)) == null);
+        // Constant macro folding produces a single push_const + ret.
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const parsed = try parser.parseSrc(a, "[1, 2, 3, 4].filter(v, v % 2 == 0).map(v, v * v)", .{});
+        const prog = try Compiler.compile(a, parsed.ok, .{});
+        try testing.expectEqual(@as(usize, 2), prog.insts.len);
+        const res = try prog.run(a, &.{}, "", .{});
+        try testing.expect(res == .value and res.value == .list_t and res.value.list_t.len == 2);
     }
 
     test "vm run budget and cancellation" {

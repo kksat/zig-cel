@@ -120,6 +120,9 @@ const cases = [_]Case{
     .{ .name = "vm_macro_loop_100", .expr = "items100.all(x, x > 0)" },
     .{ .name = "var_many_bindings", .expr = "target_a > 10 && target_b < 50 || unused_c == 1", .vars = &many_bindings },
     .{ .name = "map_large_lookup", .expr = "big_map.k15 == 15 && big_map['k18'] == 18 && has(big_map.k19)" },
+    .{ .name = "macro_fusion_filter_map", .expr = "items100.filter(x, x % 2 == 0).map(x, x * x)" },
+    .{ .name = "macro_fusion_count", .expr = "items100.map(x, x * 2).filter(x, x > 50).size()" },
+    .{ .name = "macro_map_iter", .expr = "payload.all(k, k != '')" },
 };
 
 /// Counting allocator: tracks allocation count and bytes.
