@@ -145,6 +145,40 @@ fn minMax(c: *Ctx, args: []const Value, is_min: bool) Error!Value {
                 if (l.len == 0) {
                     return c.fail("{s}(list) argument must not be empty", .{stdlib.fnName(id)});
                 }
+                // Homogeneous int_t / double_t fast loops, falling back to
+                // heterogeneous `minMaxPair` on the first mixed element.
+                if (l[0] == .int_t) {
+                    var best: i64 = l[0].int_t;
+                    for (l[1..], 1..) |item, idx| {
+                        if (item != .int_t) {
+                            var acc: Value = .{ .int_t = best };
+                            for (l[idx..]) |rem| acc = try minMaxPair(c, acc, rem, is_min);
+                            return acc;
+                        }
+                        if (is_min) {
+                            if (item.int_t < best) best = item.int_t;
+                        } else {
+                            if (item.int_t > best) best = item.int_t;
+                        }
+                    }
+                    return .{ .int_t = best };
+                }
+                if (l[0] == .double_t and !std.math.isNan(l[0].double_t)) {
+                    var best: f64 = l[0].double_t;
+                    for (l[1..], 1..) |item, idx| {
+                        if (item != .double_t or std.math.isNan(item.double_t)) {
+                            var acc: Value = .{ .double_t = best };
+                            for (l[idx..]) |rem| acc = try minMaxPair(c, acc, rem, is_min);
+                            return acc;
+                        }
+                        if (is_min) {
+                            if (item.double_t < best) best = item.double_t;
+                        } else {
+                            if (item.double_t > best) best = item.double_t;
+                        }
+                    }
+                    return .{ .double_t = best };
+                }
                 var acc = l[0];
                 for (l[1..]) |item| {
                     acc = try minMaxPair(c, acc, item, is_min);
@@ -331,10 +365,23 @@ const CodePoints = struct {
 
 fn countCodePoints(s: []const u8) usize {
     // Each code point has exactly one non-continuation lead byte
-    // (ASCII bytes count as leads). Valid UTF-8 only.
+    // (ASCII bytes count as leads). Vectorized 16 bytes at a time.
     var n: usize = 0;
-    for (s) |b| {
-        if (b & 0xC0 != 0x80) n += 1;
+    var i: usize = 0;
+    const V = @Vector(16, u8);
+    const mask_c0: V = @splat(0xC0);
+    const cont_80: V = @splat(0x80);
+    while (i + 16 <= s.len) : (i += 16) {
+        const chunk: V = s[i..][0..16].*;
+        if (@reduce(.Or, chunk) < 0x80) {
+            n += 16;
+        } else {
+            const not_cont: @Vector(16, u1) = @intFromBool((chunk & mask_c0) != cont_80);
+            n += @reduce(.Add, @as(@Vector(16, u8), not_cont));
+        }
+    }
+    while (i < s.len) : (i += 1) {
+        if (s[i] & 0xC0 != 0x80) n += 1;
     }
     return n;
 }
@@ -381,12 +428,11 @@ fn charAt(c: *Ctx, args: []const Value) Error!Value {
     if (i < 0 or i > std.math.maxInt(usize)) {
         return c.fail("index out of range: {d}", .{i});
     }
-    const n = countCodePoints(s);
     const idx: usize = @intCast(i);
-    if (idx > n) return c.fail("index out of range: {d}", .{i});
-    if (idx == n) return .{ .string_t = "" };
-    const off = byteOffsetOf(s, idx).?;
-    const l = std.unicode.utf8ByteSequenceLength(s[off]) catch 1;
+    // Walk only up to `idx` instead of scanning the entire string first.
+    const off = byteOffsetOf(s, idx) orelse return c.fail("index out of range: {d}", .{i});
+    if (off == s.len) return .{ .string_t = "" };
+    const l = codePointLen(s, off);
     return .{ .string_t = s[off .. off + l] };
 }
 
@@ -395,83 +441,53 @@ fn indexOf(c: *Ctx, args: []const Value, last: bool) Error!Value {
     if (args.len < 2 or args.len > 3) return c.noOverload(id, args);
     const s = argString(args, 0) orelse return c.noOverload(id, args);
     const sub = argString(args, 1) orelse return c.noOverload(id, args);
-    const n = countCodePoints(s);
-    const sub_n = countCodePoints(sub);
-
-    var offset: i64 = if (last) @as(i64, @intCast(n)) - 1 else 0;
     const has_offset = args.len == 3;
+    var offset: i64 = 0;
     if (has_offset) {
         offset = argInt(args, 2) orelse return c.noOverload(id, args);
     }
 
     if (sub.len == 0) {
-        if (offset < 0) {
-            return c.fail("index out of range: {d}", .{offset});
+        const n = countCodePoints(s);
+        if (!has_offset) {
+            // cel-go: lastIndexOf("") is len, indexOf("") is 0.
+            return .{ .int_t = if (last) @intCast(n) else 0 };
         }
+        if (offset < 0) return c.fail("index out of range: {d}", .{offset});
         const off0: usize = @intCast(offset);
-        if (!has_offset and last) {
-            // cel-go: lastIndexOf of the empty string is the length.
-            return .{ .int_t = @intCast(n) };
-        }
-        // Empty substring matches at the search offset, clamped to the end.
         if (off0 > n) return .{ .int_t = @intCast(n) };
         return .{ .int_t = offset };
     }
-    // A string shorter than the substring cannot contain it (cel-go checks
-    // byte lengths; this also covers the empty-string default offset of
-    // -1 for lastIndexOf on an empty string).
+    // A string shorter than the substring cannot contain it.
     if (s.len < sub.len) {
+        if (has_offset and offset < 0) return c.fail("index out of range: {d}", .{offset});
         return .{ .int_t = -1 };
     }
-    if (offset < 0) {
+    if (has_offset and offset < 0) {
         return c.fail("index out of range: {d}", .{offset});
-    }
-    const off: usize = @intCast(offset);
-    // An offset past the end of the string is an error (matching the
-    // cel-spec testdata, which cel-go skips pending its own update).
-    if (off > n) {
-        return c.fail("index out of range: {d}", .{offset});
-    }
-    if (off >= n) {
-        return .{ .int_t = -1 };
     }
 
     if (!last) {
-        // Walk code point boundaries forward from `off`, comparing the
-        // sub-string's bytes at each boundary (UTF-8 equality at a
-        // boundary is code point equality).
-        var boff = byteOffsetOf(s, off) orelse return .{ .int_t = -1 };
-        var i: usize = off;
-        while (i + sub_n <= n) : (i += 1) {
-            if (boff + sub.len <= s.len and std.mem.eql(u8, s[boff .. boff + sub.len], sub)) {
-                return .{ .int_t = @intCast(i) };
-            }
-            boff += codePointLen(s, boff);
-        }
-        return .{ .int_t = -1 };
+        // Valid UTF-8 is self-synchronizing: `sub` can only match on a code
+        // point boundary, so SIMD `std.mem.indexOfPos` finds the exact byte
+        // offset and we only count code points in the matched prefix.
+        const off: usize = if (has_offset) @intCast(offset) else 0;
+        const boff = if (off == 0) 0 else (byteOffsetOf(s, off) orelse return c.fail("index out of range: {d}", .{offset}));
+        if (boff >= s.len) return .{ .int_t = -1 };
+        const found = std.mem.indexOfPos(u8, s, boff, sub) orelse return .{ .int_t = -1 };
+        return .{ .int_t = @intCast(off + countCodePoints(s[boff..found])) };
     }
 
-    // lastIndexOf: walk boundaries backward from the (clamped) offset.
-    var boff = byteOffsetOf(s, off).?;
-    var i: usize = off;
-    // Clamp so that i + sub_n <= n.
-    const max_start: usize = n - sub_n;
-    if (i > max_start) {
-        boff = byteOffsetOf(s, max_start).?;
-        i = max_start;
+    if (!has_offset) {
+        const found = std.mem.lastIndexOf(u8, s, sub) orelse return .{ .int_t = -1 };
+        return .{ .int_t = @intCast(countCodePoints(s[0..found])) };
     }
-    while (true) {
-        if (boff + sub.len <= s.len and std.mem.eql(u8, s[boff .. boff + sub.len], sub)) {
-            return .{ .int_t = @intCast(i) };
-        }
-        if (i == 0) break;
-        i -= 1;
-        // Walk back over continuation bytes to the previous boundary.
-        var b = boff - 1;
-        while (b > 0 and (s[b] & 0xC0) == 0x80) b -= 1;
-        boff = b;
-    }
-    return .{ .int_t = -1 };
+    const off: usize = @intCast(offset);
+    const boff = byteOffsetOf(s, off) orelse return c.fail("index out of range: {d}", .{offset});
+    if (boff >= s.len) return .{ .int_t = -1 };
+    const limit = @min(s.len, boff + sub.len);
+    const found = std.mem.lastIndexOf(u8, s[0..limit], sub) orelse return .{ .int_t = -1 };
+    return .{ .int_t = @intCast(countCodePoints(s[0..found])) };
 }
 
 fn asciiCase(c: *Ctx, args: []const Value, upper: bool) Error!Value {
@@ -619,16 +635,26 @@ fn join(c: *Ctx, args: []const Value) Error!Value {
         (argString(args, 1) orelse return c.noOverload(.ext_join, args))
     else
         "";
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(c.alloc);
-    for (args[0].list_t, 0..) |item, i| {
-        if (item != .string_t) {
-            return c.fail("join: invalid input", .{});
-        }
-        if (i > 0) out.appendSlice(c.alloc, sep) catch return error.OutOfMemory;
-        out.appendSlice(c.alloc, item.string_t) catch return error.OutOfMemory;
+    const list = args[0].list_t;
+    if (list.len == 0) return .{ .string_t = "" };
+    // Compute exact output length first so we allocate once with zero copies.
+    var total_len: usize = sep.len * (list.len - 1);
+    for (list) |item| {
+        if (item != .string_t) return c.fail("join: invalid input", .{});
+        total_len += item.string_t.len;
     }
-    return .{ .string_t = out.toOwnedSlice(c.alloc) catch return error.OutOfMemory };
+    const out = c.alloc.alloc(u8, total_len) catch return error.OutOfMemory;
+    var pos: usize = 0;
+    for (list, 0..) |item, i| {
+        if (i > 0 and sep.len > 0) {
+            @memcpy(out[pos .. pos + sep.len], sep);
+            pos += sep.len;
+        }
+        const s = item.string_t;
+        @memcpy(out[pos .. pos + s.len], s);
+        pos += s.len;
+    }
+    return .{ .string_t = out };
 }
 
 fn quote(c: *Ctx, args: []const Value) Error!Value {
@@ -698,14 +724,18 @@ fn format(c: *Ctx, args: []const Value) Error!Value {
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(c.alloc);
+    out.ensureTotalCapacity(c.alloc, fmt_str.len + 32) catch return error.OutOfMemory;
     var arg_index: usize = 0;
     var i: usize = 0;
     while (i < fmt_str.len) {
-        if (fmt_str[i] != '%') {
-            out.append(c.alloc, fmt_str[i]) catch return error.OutOfMemory;
-            i += 1;
-            continue;
+        const next_pct = std.mem.indexOfScalarPos(u8, fmt_str, i, '%') orelse {
+            out.appendSlice(c.alloc, fmt_str[i..]) catch return error.OutOfMemory;
+            break;
+        };
+        if (next_pct > i) {
+            out.appendSlice(c.alloc, fmt_str[i..next_pct]) catch return error.OutOfMemory;
         }
+        i = next_pct;
         if (i + 1 < fmt_str.len and fmt_str[i + 1] == '%') {
             out.append(c.alloc, '%') catch return error.OutOfMemory;
             i += 2;
@@ -721,7 +751,7 @@ fn format(c: *Ctx, args: []const Value) Error!Value {
         i += 1 + consumed;
         arg_index += 1;
     }
-    return .{ .string_t = out.toOwnedSlice(c.alloc) catch return error.OutOfMemory };
+    return .{ .string_t = out.items };
 }
 
 /// Format one clause; returns the number of bytes consumed from `spec`
@@ -1010,11 +1040,36 @@ const ExactDecimal = struct {
             ed.point = 1;
             return ed;
         }
+        // Strip trailing zero bits from the mantissa (e.g. 1.5 has 51
+        // trailing zeros: reduces 3*2^51 * 2^-52 to 3 * 2^-1).
+        const tz: u6 = @intCast(@ctz(m));
+        m >>= tz;
+        e += tz;
+
+        const pow5 = [_]u64{
+            1,         5,         25,          125,          625,          3125,         15625,
+            78125,     390625,    1953125,     9765625,      48828125,     244140625,    1220703125,
+        };
+
+        // Fast path: value fits in a single u64 (covers most ordinary doubles).
+        if (e >= 0 and e <= 63 and @clz(m) >= @as(u7, @intCast(e))) {
+            const val: u64 = m << @as(u6, @intCast(e));
+            ed.setFromU64(val, 0);
+            return ed;
+        }
+        if (e < 0 and -e <= 13) {
+            const k: usize = @intCast(-e);
+            const mul = @mulWithOverflow(m, pow5[k]);
+            if (mul[1] == 0) {
+                ed.setFromU64(mul[0], @intCast(k));
+                return ed;
+            }
+        }
 
         // Little-endian base-2^32 limbs. Max width:
         //   e >= 0: 53 + e <= 1024 bits
         //   e < 0:  53 + bits(5^1074) <= ~2550 bits
-        var limbs: [100]u32 = @splat(0);
+        var limbs: [100]u32 = undefined;
         var n_limbs: usize = 1;
         limbs[0] = @truncate(m);
         if (m >> 32 != 0) {
@@ -1026,31 +1081,33 @@ const ExactDecimal = struct {
             // value = m << e (an integer).
             const limb_shift: usize = @intCast(@divTrunc(e, 32));
             const bit_shift: u5 = @intCast(@mod(e, 32));
-            var shifted: [100]u32 = @splat(0);
             var carry: u32 = 0;
-            var i: usize = 0;
+            var i: usize = n_limbs;
+            // Shift high-to-low? Easier to compute low-to-high into a small
+            // 3-word staging buffer since n_limbs <= 2 before shifting.
+            var tmp: [3]u32 = .{ 0, 0, 0 };
+            i = 0;
             while (i < n_limbs) : (i += 1) {
                 const lo: u64 = @as(u64, limbs[i]) << bit_shift;
-                shifted[limb_shift + i] = @as(u32, @truncate(lo)) | carry;
+                tmp[i] = @as(u32, @truncate(lo)) | carry;
                 carry = @as(u32, @truncate(lo >> 32));
             }
-            var total = limb_shift + n_limbs;
+            var tmp_len = n_limbs;
             if (carry != 0) {
-                shifted[total] = carry;
-                total += 1;
+                tmp[tmp_len] = carry;
+                tmp_len += 1;
             }
-            limbs = shifted;
-            n_limbs = total;
+            @memset(limbs[0..limb_shift], 0);
+            @memcpy(limbs[limb_shift .. limb_shift + tmp_len], tmp[0..tmp_len]);
+            n_limbs = limb_shift + tmp_len;
         } else {
             // value = m * 5^k / 10^k with k = -e: multiply m by 5^k, then
             // place the decimal point k digits from the right.
             const k: u32 = @intCast(-e);
             var remaining = k;
-            // 5^13 = 1220703125: multiply in chunks of 13 fives.
-            const chunk_pows: u32 = 13;
             while (remaining > 0) {
-                const take: u32 = @min(remaining, chunk_pows);
-                const factor: u64 = std.math.pow(u64, 5, take);
+                const take: u32 = @min(remaining, 13);
+                const factor: u64 = pow5[take];
                 remaining -= take;
                 var carry: u64 = 0;
                 var i: usize = 0;
@@ -1061,24 +1118,22 @@ const ExactDecimal = struct {
                 }
                 if (i > n_limbs) n_limbs = i;
             }
-            ed.point = -@as(i32, @intCast(k));
         }
 
-        // Convert limbs to decimal digits (least significant first), then
-        // reverse.
+        // Convert limbs in place to decimal digits (least significant first),
+        // then reverse.
         ed.n_digits = 0;
-        var work = limbs;
         var wn = n_limbs;
         while (wn > 0) {
             var rem: u64 = 0;
             var i: usize = wn;
             while (i > 0) {
                 i -= 1;
-                const cur = (rem << 32) | work[i];
-                work[i] = @truncate(cur / 1_000_000_000);
+                const cur = (rem << 32) | limbs[i];
+                limbs[i] = @truncate(cur / 1_000_000_000);
                 rem = cur % 1_000_000_000;
             }
-            while (wn > 0 and work[wn - 1] == 0) wn -= 1;
+            while (wn > 0 and limbs[wn - 1] == 0) wn -= 1;
             var chunk_val: u32 = @intCast(rem);
             var digit_count: usize = 0;
             while (digit_count < 9) : (digit_count += 1) {
@@ -1098,11 +1153,23 @@ const ExactDecimal = struct {
         if (e >= 0) {
             ed.point = @intCast(ed.n_digits);
         } else {
-            // digits represent m * 5^k; the value is digits * 10^-k, so the
-            // decimal point sits k digits from the right.
             ed.point = @as(i32, @intCast(ed.n_digits)) - @as(i32, @intCast(-e));
         }
         return ed;
+    }
+
+    fn setFromU64(ed: *ExactDecimal, val_in: u64, scale_neg: i32) void {
+        var v = val_in;
+        var n: usize = 0;
+        while (true) {
+            ed.digits[n] = @intCast('0' + v % 10);
+            n += 1;
+            v /= 10;
+            if (v == 0) break;
+        }
+        std.mem.reverse(u8, ed.digits[0..n]);
+        ed.n_digits = n;
+        ed.point = @as(i32, @intCast(n)) - scale_neg;
     }
 };
 
@@ -1418,6 +1485,18 @@ const tests = struct {
         try checkErr("[1].join()");
         try check("'Ta©oCαt'.reverse() == 'tαCo©aT'", "true");
         try check("strings.quote('a\\nb') == '\"a\\\\nb\"'", "true");
+        // Long (>16B) ASCII and mixed UTF-8 SIMD paths.
+        try check("'aaaaaaaaaaaaaaaaaaaaneedle'.indexOf('needle') == 20", "true");
+        try check("'aaaaaaaaaaaaaaaaaaaaneedle'.lastIndexOf('needle') == 20", "true");
+        try check("'aaaaaaaaaaaaaaaaaaaa©αneedle'.indexOf('needle') == 22", "true");
+        try check("'aaaaaaaaaaaaaaaaaaaa©αneedle'.lastIndexOf('©', 21) == 20", "true");
+        try check("size('0123456789abcdef0123456789abcdef') == 32", "true");
+        try check("size('0123456789abcdef©α') == 18", "true");
+        // Homogeneous and mixed list min/max.
+        try check("math.greatest([1, 5, 3, 9, 2]) == 9", "true");
+        try check("math.least([1, 5, 3, -9, 2]) == -9", "true");
+        try check("math.greatest([1.5, 5.5, 3.2]) == 5.5", "true");
+        try check("math.greatest([1, 5, 9.5, 2]) == 9.5", "true");
     }
 
     test "strings format" {
