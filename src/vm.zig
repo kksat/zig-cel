@@ -101,14 +101,12 @@ pub const Op = enum(u8) {
     push_local,
     /// a: name index.
     push_var,
-    /// a: const index (field name). Pops operand; map select.
+    /// a: const index (field name), b: chain index or `no_chain`. Pops operand; map select.
     select,
     /// a: const index (field name). Pops operand; presence test (has()).
     select_test,
-    /// a: chain index. Pops operand; when it is an unbound-name error,
-    /// resolve the (possibly container-qualified) chain against bindings
-    /// and type names; otherwise push the operand back.
-    select_qualified,
+    /// a: const index (string key). Pops operand; map indexing with pre-hashed string key.
+    index_const_str,
     /// a: function id, b: arity. Pops args; propagates error args.
     call,
     /// Specialized fast-path opcodes for hot standard operators (arity 2,
@@ -166,6 +164,8 @@ pub const Op = enum(u8) {
     ret,
 };
 
+const no_chain: u32 = std.math.maxInt(u32);
+
 pub const Inst = struct {
     op: Op,
     a: u32 = 0,
@@ -202,6 +202,8 @@ pub const Program = struct {
     host: []const HostFn = &.{},
     insts: []Inst,
     consts: []Value,
+    /// Precomputed Wyhash per constant (for `.string_t` constants).
+    const_hashes: []u64,
     names: [][]const u8,
     name_abs: []bool,
     chains: [][]const u8,
@@ -216,6 +218,13 @@ pub const Program = struct {
     locals: []Value,
     args_buf: []Value,
     resolved_vars: []StackVal,
+    /// Cached binding index hint per variable for O(1) resolution when
+    /// callers pass bindings in consistent order.
+    last_var_idx: []u32,
+    /// Fallback resolved flags when a program references > 64 distinct vars.
+    var_resolved_extra: []bool,
+    /// True when `run_candidates` already holds the empty-container lists.
+    chains_empty_ready: bool = false,
     /// Candidates per chain for the current run (container-expanded).
     run_candidates: [][]const []const u8,
     /// Bindings of the current run.
@@ -234,6 +243,7 @@ pub const Program = struct {
             .prog = prog,
             .ctx = stdlib.Ctx.init(alloc),
             .sp = 0,
+            .container = container,
             .limited = opts.max_steps != null or opts.cancel != null,
             .max_steps = opts.max_steps,
             .cancel = opts.cancel,
@@ -241,15 +251,13 @@ pub const Program = struct {
         vm.ctx.regexes = prog.regexes;
         vm.ctx.ext = prog.ext;
         prog.run_vars = vars;
-        vm.prepareChains(container) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => unreachable,
-        };
-        _ = prog.backing;
-        vm.resolveVars(container) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => unreachable,
-        };
+        if (prog.var_resolved_extra.len > 0) @memset(prog.var_resolved_extra, false);
+        if (prog.chains.len > 0 and !(container.len == 0 and prog.chains_empty_ready)) {
+            vm.prepareChains(container) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => unreachable,
+            };
+        }
         const r = try vm.execStackVal(0, @intCast(prog.insts.len));
         return switch (r) {
             .val => |v| .{ .value = v },
@@ -260,6 +268,7 @@ pub const Program = struct {
     pub fn deinit(prog: *Program, alloc: std.mem.Allocator) void {
         alloc.free(prog.insts);
         alloc.free(prog.consts);
+        alloc.free(prog.const_hashes);
         alloc.free(prog.names);
         alloc.free(prog.name_abs);
         for (prog.chains) |ch| alloc.free(ch);
@@ -275,6 +284,8 @@ pub const Program = struct {
         alloc.free(prog.locals);
         alloc.free(prog.args_buf);
         alloc.free(prog.resolved_vars);
+        alloc.free(prog.last_var_idx);
+        alloc.free(prog.var_resolved_extra);
         for (prog.run_candidates) |list| alloc.free(list);
         alloc.free(prog.run_candidates);
         alloc.destroy(prog);
@@ -285,6 +296,9 @@ const Vm = struct {
     prog: *Program,
     ctx: stdlib.Ctx,
     sp: usize,
+    container: []const u8,
+    /// Bitmask of lazily resolved variables (for indices 0..63).
+    resolved_mask: u64 = 0,
     /// Run limits (RunOptions); enforced at exec entry (see exec docs).
     limited: bool = false,
     steps: u64 = 0,
@@ -344,35 +358,61 @@ const Vm = struct {
             prog.run_candidates[i] = list.toOwnedSlice(backing) catch return error.OutOfMemory;
             if (old.len > 0) backing.free(old);
         }
+        prog.chains_empty_ready = container.len == 0;
     }
 
-    /// Resolve referenced variable names against the bindings.
-    fn resolveVars(vm: *Vm, container: []const u8) stdlib.Error!void {
-        const prog = vm.prog;
-        for (prog.names, 0..) |name, i| {
-            prog.resolved_vars[i] = resolveName(vm, name, prog.run_vars, container, prog.name_abs[i]);
+    /// Lazily resolve variable `idx` on first access in this run, using
+    /// `last_var_idx[idx]` as an O(1) hint before falling back to linear scan.
+    inline fn getVar(vm: *Vm, idx: u32) StackVal {
+        if (idx < 64) {
+            const bit = @as(u64, 1) << @intCast(idx);
+            if ((vm.resolved_mask & bit) != 0) return vm.prog.resolved_vars[idx];
+            const sv = vm.resolveVarAt(idx);
+            vm.prog.resolved_vars[idx] = sv;
+            vm.resolved_mask |= bit;
+            return sv;
         }
+        const extra_idx = idx - 64;
+        if (vm.prog.var_resolved_extra[extra_idx]) return vm.prog.resolved_vars[idx];
+        const sv = vm.resolveVarAt(idx);
+        vm.prog.resolved_vars[idx] = sv;
+        vm.prog.var_resolved_extra[extra_idx] = true;
+        return sv;
     }
 
-    fn resolveName(vm: *Vm, name: []const u8, vars: []const Binding, container: []const u8, abs: bool) StackVal {
-        if (abs) {
-            for (vars) |v| {
-                if (std.mem.eql(u8, v.name, name)) return .{ .val = v.value };
+    fn resolveVarAt(vm: *Vm, idx: u32) StackVal {
+        const prog = vm.prog;
+        const name = prog.names[idx];
+        const vars = prog.run_vars;
+        const abs = prog.name_abs[idx];
+        const container = vm.container;
+        // Fast path: empty container (or abs) + cached binding index hint.
+        if (container.len == 0 or abs) {
+            const hint = prog.last_var_idx[idx];
+            if (hint < vars.len and std.mem.eql(u8, vars[hint].name, name)) {
+                return .{ .val = vars[hint].value };
             }
-        } else {
-            if (container.len > 0) {
-                var end = container.len;
-                while (true) {
-                    const q = std.fmt.allocPrint(vm.ctx.alloc, "{s}.{s}", .{ container[0..end], name }) catch return errOf("out of memory");
-                    for (vars) |v| {
-                        if (std.mem.eql(u8, v.name, q)) return .{ .val = v.value };
-                    }
-                    const dot = std.mem.lastIndexOfScalar(u8, container[0..end], '.') orelse break;
-                    end = dot;
+            for (vars, 0..) |v, vi| {
+                if (std.mem.eql(u8, v.name, name)) {
+                    prog.last_var_idx[idx] = @intCast(vi);
+                    return .{ .val = v.value };
                 }
             }
-            for (vars) |v| {
-                if (std.mem.eql(u8, v.name, name)) return .{ .val = v.value };
+        } else {
+            var end = container.len;
+            while (true) {
+                const q = std.fmt.allocPrint(vm.ctx.alloc, "{s}.{s}", .{ container[0..end], name }) catch return errOf("out of memory");
+                for (vars) |v| {
+                    if (std.mem.eql(u8, v.name, q)) return .{ .val = v.value };
+                }
+                const dot = std.mem.lastIndexOfScalar(u8, container[0..end], '.') orelse break;
+                end = dot;
+            }
+            for (vars, 0..) |v, vi| {
+                if (std.mem.eql(u8, v.name, name)) {
+                    prog.last_var_idx[idx] = @intCast(vi);
+                    return .{ .val = v.value };
+                }
             }
         }
         // Bare type denotations (int, string, list, ...). `dyn`,
@@ -421,7 +461,7 @@ const Vm = struct {
                 continue :sw insts[pc].op;
             },
             .push_var => {
-                stack[vm.sp] = vm.prog.resolved_vars[insts[pc].a];
+                stack[vm.sp] = vm.getVar(insts[pc].a);
                 vm.sp += 1;
                 pc += 1;
                 continue :sw insts[pc].op;
@@ -433,10 +473,10 @@ const Vm = struct {
                 pc += 1;
                 continue :sw insts[pc].op;
             },
-            .select_qualified => {
+            .index_const_str => {
                 const inst = insts[pc];
                 const operand = vm.pop();
-                vm.push(vm.resolveQualified(inst, operand));
+                vm.doIndexConstStr(inst, operand);
                 pc += 1;
                 continue :sw insts[pc].op;
             },
@@ -927,15 +967,21 @@ const Vm = struct {
 
     fn doSelect(vm: *Vm, inst: Inst, operand: StackVal) void {
         const field = vm.prog.consts[inst.a].string_t;
+        const hash = vm.prog.const_hashes[inst.a];
         switch (operand) {
-            .err => vm.push(operand),
+            .err => |e| {
+                if (inst.b != no_chain and e.unbound) {
+                    vm.push(vm.resolveQualified(inst.b, operand));
+                } else {
+                    vm.push(operand);
+                }
+            },
             .val => |v| {
                 switch (v) {
                     .map_t => |m| {
-                        const key = Value{ .string_t = field };
                         if (inst.op == .select_test) {
-                            vm.push(.{ .val = .{ .bool_t = m.has(key) } });
-                        } else if (m.get(key)) |val| {
+                            vm.push(.{ .val = .{ .bool_t = m.hasString(field, hash) } });
+                        } else if (m.getString(field, hash)) |val| {
                             vm.push(.{ .val = val });
                         } else {
                             vm.pushErr("no such key: '{s}'", .{field});
@@ -953,27 +999,45 @@ const Vm = struct {
         }
     }
 
-    fn resolveQualified(vm: *Vm, inst: Inst, operand: StackVal) StackVal {
+    fn doIndexConstStr(vm: *Vm, inst: Inst, operand: StackVal) void {
+        const key = vm.prog.consts[inst.a].string_t;
+        const hash = vm.prog.const_hashes[inst.a];
         switch (operand) {
-            .err => |e| {
-                if (!e.unbound) return operand;
-                const candidates = vm.prog.run_candidates[inst.a];
-                for (candidates) |cand| {
-                    for (vm.prog.run_vars) |v| {
-                        if (std.mem.eql(u8, v.name, cand)) {
-                            return .{ .val = v.value };
-                        }
+            .err => vm.push(operand),
+            .val => |v| switch (v) {
+                .map_t => |m| {
+                    if (m.getString(key, hash)) |val| {
+                        vm.push(.{ .val = val });
+                    } else {
+                        vm.pushErr("no such key: {s}", .{key});
                     }
-                }
-                for (candidates) |cand| {
-                    if (value_mod.Type.fromName(cand)) |t| {
-                        return .{ .val = .{ .type_t = t } };
-                    }
-                }
-                return operand;
+                },
+                .list_t => {
+                    vm.pushErr("invalid_argument: list index must be an integer, not string", .{});
+                },
+                else => {
+                    _ = vm.ctx.noOverload(.index, &.{ v, .{ .string_t = key } }) catch {};
+                    vm.pushCtxError();
+                },
             },
-            .val => return operand,
         }
+    }
+
+    fn resolveQualified(vm: *Vm, chain_idx: u32, operand: StackVal) StackVal {
+        const candidates = vm.prog.run_candidates[chain_idx];
+        for (candidates) |cand| {
+            for (vm.prog.run_vars) |v| {
+                if (std.mem.eql(u8, v.name, cand)) {
+                    return .{ .val = v.value };
+                }
+            }
+        }
+        for (candidates) |cand| {
+            if (value_mod.Type.fromName(cand)) |t| {
+                return .{ .val = .{ .type_t = t } };
+            }
+        }
+        return operand;
     }
 
     fn doCall(vm: *Vm, inst: Inst) RunError!void {
@@ -1464,17 +1528,28 @@ pub const Compiler = struct {
                 try c.emitNode(operand);
                 const field_idx = try c.addConst(.{ .string_t = n.payload.str });
                 const op: Op = if (n.flags.test_only) .select_test else .select;
-                try c.emit(.{ .op = op, .a = field_idx });
-                // Qualified-name fallback for pure chains rooted at an ident.
-                if (c.chainOf(node)) |chain| {
-                    const chain_idx = try c.addChain(chain.name, chain.abs);
-                    try c.emit(.{ .op = .select_qualified, .a = chain_idx });
+                // Attach qualified-name fallback directly to `.select` so
+                // successful field reads pay zero extra instruction cost.
+                var chain_idx: u32 = no_chain;
+                if (!n.flags.test_only) {
+                    if (c.chainOf(node)) |chain| {
+                        chain_idx = try c.addChain(chain.name, chain.abs);
+                    }
                 }
+                try c.emit(.{ .op = op, .a = field_idx, .b = chain_idx });
             },
 
             .call => {
                 const kids = c.tree.children(node);
                 const fid = stdlib.fnIdFromName(n.payload.str);
+                if (fid == .index and kids.len == 2) {
+                    if (c.constStringOf(kids[1])) |key| {
+                        const key_idx = try c.addConst(.{ .string_t = key });
+                        try c.emitNode(kids[0]);
+                        try c.emit(.{ .op = .index_const_str, .a = key_idx });
+                        return;
+                    }
+                }
                 if (fid == .matches and kids.len == 2) {
                     if (c.constStringOf(kids[1])) |pattern| {
                         if (try c.addRegex(pattern)) |re_idx| {
@@ -1742,6 +1817,10 @@ pub const Compiler = struct {
         prog.host = c.options.host;
         prog.insts = c.insts.toOwnedSlice(alloc) catch return error.OutOfMemory;
         prog.consts = c.consts.toOwnedSlice(alloc) catch return error.OutOfMemory;
+        prog.const_hashes = alloc.alloc(u64, prog.consts.len) catch return error.OutOfMemory;
+        for (prog.consts, 0..) |v, i| {
+            prog.const_hashes[i] = if (v == .string_t) Map.hashString(v.string_t) else 0;
+        }
         prog.names = c.names.toOwnedSlice(alloc) catch return error.OutOfMemory;
         prog.name_abs = c.name_abs.toOwnedSlice(alloc) catch return error.OutOfMemory;
         prog.chains = c.chains.toOwnedSlice(alloc) catch return error.OutOfMemory;
@@ -1756,6 +1835,13 @@ pub const Compiler = struct {
         prog.locals = alloc.alloc(Value, @max(c.n_locals, 1)) catch return error.OutOfMemory;
         prog.args_buf = alloc.alloc(Value, prog.max_arity) catch return error.OutOfMemory;
         prog.resolved_vars = alloc.alloc(StackVal, @max(n_names, 1)) catch return error.OutOfMemory;
+        prog.last_var_idx = alloc.alloc(u32, @max(n_names, 1)) catch return error.OutOfMemory;
+        @memset(prog.last_var_idx, 0);
+        prog.var_resolved_extra = if (n_names > 64)
+            (alloc.alloc(bool, n_names - 64) catch return error.OutOfMemory)
+        else
+            &.{};
+        prog.chains_empty_ready = false;
         prog.run_candidates = alloc.alloc([]const []const u8, @max(n_chains, 1)) catch return error.OutOfMemory;
         for (prog.run_candidates) |*list| list.* = &.{};
         prog.run_vars = &.{};
@@ -1980,6 +2066,41 @@ const tests = struct {
         try testing.expect((try evalToDisplay("x % 0", &vars)) == null);
         try testing.expect((try evalToDisplay("items[99]", &vars)) == null);
         try testing.expect((try evalToDisplay("items[-1]", &vars)) == null);
+    }
+
+    test "vm lazy var hints, container switching, and pre-hashed map lookups" {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        // Reordered bindings across runs on the same Program must invalidate
+        // the cached index hint cleanly.
+        const p1 = try parser.parseSrc(a, "x > 10 && y < 20 || missing_var == 1", .{});
+        const prog1 = try Compiler.compile(a, p1.ok, .{});
+        const vars_a = [_]Binding{
+            .{ .name = "pad0", .value = .{ .int_t = 0 } },
+            .{ .name = "x", .value = .{ .int_t = 15 } },
+            .{ .name = "y", .value = .{ .int_t = 5 } },
+        };
+        const vars_b = [_]Binding{
+            .{ .name = "y", .value = .{ .int_t = 5 } },
+            .{ .name = "x", .value = .{ .int_t = 15 } },
+        };
+        const r1 = try prog1.run(a, &vars_a, "", .{});
+        try testing.expect(r1 == .value and r1.value == .bool_t and r1.value.bool_t);
+        const r2 = try prog1.run(a, &vars_b, "", .{});
+        try testing.expect(r2 == .value and r2.value == .bool_t and r2.value.bool_t);
+
+        // Large map (> linear_scan_max) select, has(), and constant string index.
+        const entries = try a.alloc(Map.Entry, 12);
+        for (entries, 0..) |*e, i| {
+            const k = try std.fmt.allocPrint(a, "k{d}", .{i});
+            e.* = .{ .key = .{ .string_t = k }, .value = .{ .int_t = @intCast(i) } };
+        }
+        const big = try Map.init(a, entries);
+        const mvars = [_]Binding{.{ .name = "m", .value = .{ .map_t = big } }};
+        try check("m.k10 == 10 && m['k11'] == 11 && has(m.k9) && !has(m.nope)", "true", &mvars);
+        try testing.expect((try evalToDisplay("m['nope']", &mvars)) == null);
     }
 
     test "vm run budget and cancellation" {

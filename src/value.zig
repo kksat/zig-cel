@@ -465,6 +465,33 @@ pub const Map = struct {
         }
     }
 
+    pub fn hashString(s: []const u8) u64 {
+        return std.hash.Wyhash.hash(0xCE1, s);
+    }
+
+    pub fn getString(m: *const Map, key: []const u8, precomputed_hash: u64) ?Value {
+        const n = m.entries.len;
+        if (n == 0) return null;
+        if (n <= linear_scan_max) {
+            for (m.entries) |*e| {
+                if (e.key == .string_t and std.mem.eql(u8, e.key.string_t, key)) return e.value;
+            }
+            return null;
+        }
+        var slot: usize = precomputed_hash & m.mask;
+        while (true) {
+            const v = m.index[slot];
+            if (v == 0) return null;
+            const e = &m.entries[v - 1];
+            if (e.key == .string_t and std.mem.eql(u8, e.key.string_t, key)) return e.value;
+            slot = (slot + 1) & m.mask;
+        }
+    }
+
+    pub fn hasString(m: *const Map, key: []const u8, precomputed_hash: u64) bool {
+        return m.getString(key, precomputed_hash) != null;
+    }
+
     pub fn has(m: *const Map, key: Value) bool {
         return m.get(key) != null;
     }
