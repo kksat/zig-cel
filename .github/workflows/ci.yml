@@ -10,7 +10,7 @@ jobs:
     name: formatting
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
           version: "0.17.1"
@@ -27,7 +27,7 @@ jobs:
         # that only surface with optimizations enabled.
         optimize: [Debug, ReleaseFast]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
           version: "0.17.1"
@@ -41,7 +41,7 @@ jobs:
     name: public interface
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
           version: "0.17.1"
