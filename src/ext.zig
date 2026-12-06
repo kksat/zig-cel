@@ -138,6 +138,7 @@ fn minMaxPair(c: *Ctx, a: Value, b: Value, is_min: bool) Error!Value {
 fn minMax(c: *Ctx, args: []const Value, is_min: bool) Error!Value {
     const id: FnId = if (is_min) .math_min else .math_max;
     switch (args.len) {
+        0 => return c.noOverload(id, args),
         1 => {
             // Identity for scalars; fold for lists.
             if (args[0] == .list_t) {
@@ -191,7 +192,13 @@ fn minMax(c: *Ctx, args: []const Value, is_min: bool) Error!Value {
             return args[0];
         },
         2 => return minMaxPair(c, args[0], args[1], is_min),
-        else => return c.noOverload(id, args),
+        else => {
+            var acc = args[0];
+            for (args[1..]) |item| {
+                acc = try minMaxPair(c, acc, item, is_min);
+            }
+            return acc;
+        },
     }
 }
 
