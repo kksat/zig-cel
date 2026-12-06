@@ -1,0 +1,12 @@
+.{
+    .name = .cel_consumer,
+    .version = "0.0.0",
+    .fingerprint = 0x76d3c0fa3934b2a4,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // Path dependency on the repository root: the consumer always
+        // builds against the checkout it lives in.
+        .cel = .{ .path = "../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

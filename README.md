@@ -222,6 +222,14 @@ cancellation, and must terminate on their own.
     zig build conformance # conformance suite only (also installs cel-conformance)
     zig build -Doptimize=ReleaseFast bench  # latency + memory benchmarks
 
+CI (`.github/workflows/ci.yml`) checks formatting (`zig fmt --check`), runs
+the unit + conformance tests in Debug and ReleaseFast, and builds
+`ci/consumer` — a downstream package that depends on zig-cel exactly the
+way external repos do and exercises the documented public API — so that
+breaking interface changes fail CI. When the public API intentionally
+changes, update `ci/consumer/src/main.zig` to match and bump the package
+version in `build.zig.zon`.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE). Conformance test data is
