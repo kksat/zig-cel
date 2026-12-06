@@ -40,7 +40,13 @@ fn makeBindings(a: std.mem.Allocator) ![]Binding {
     payload_entries[1] = .{ .key = .{ .string_t = "roles" }, .value = .{ .list_t = items } };
     payload_entries[2] = .{ .key = .{ .string_t = "count" }, .value = .{ .int_t = 42 } };
     const payload = try value_mod.Map.init(a, payload_entries);
-    const bindings = try a.alloc(Binding, 12);
+    const big_entries = try a.alloc(value_mod.Map.Entry, 20);
+    for (big_entries, 0..) |*e, i| {
+        const key = try std.fmt.allocPrint(a, "k{d}", .{i});
+        e.* = .{ .key = .{ .string_t = key }, .value = .{ .int_t = @intCast(i) } };
+    }
+    const big_map = try value_mod.Map.init(a, big_entries);
+    const bindings = try a.alloc(Binding, 13);
     bindings[0] = .{ .name = "x", .value = .{ .int_t = 42 } };
     bindings[1] = .{ .name = "y", .value = .{ .int_t = 17 } };
     bindings[2] = .{ .name = "name", .value = .{ .string_t = "prefix-middle-suffix" } };
@@ -58,8 +64,24 @@ fn makeBindings(a: std.mem.Allocator) ![]Binding {
     bindings[9] = .{ .name = "items100", .value = .{ .list_t = items100 } };
     bindings[10] = .{ .name = "long_str", .value = .{ .string_t = long_buf } };
     bindings[11] = .{ .name = "words", .value = .{ .list_t = words } };
+    bindings[12] = .{ .name = "big_map", .value = .{ .map_t = big_map } };
     return bindings;
 }
+
+const many_bindings = [_]Binding{
+    .{ .name = "v00", .value = .{ .int_t = 0 } },       .{ .name = "v01", .value = .{ .int_t = 1 } },
+    .{ .name = "v02", .value = .{ .int_t = 2 } },       .{ .name = "v03", .value = .{ .int_t = 3 } },
+    .{ .name = "v04", .value = .{ .int_t = 4 } },       .{ .name = "v05", .value = .{ .int_t = 5 } },
+    .{ .name = "v06", .value = .{ .int_t = 6 } },       .{ .name = "v07", .value = .{ .int_t = 7 } },
+    .{ .name = "v08", .value = .{ .int_t = 8 } },       .{ .name = "v09", .value = .{ .int_t = 9 } },
+    .{ .name = "v10", .value = .{ .int_t = 10 } },      .{ .name = "v11", .value = .{ .int_t = 11 } },
+    .{ .name = "v12", .value = .{ .int_t = 12 } },      .{ .name = "v13", .value = .{ .int_t = 13 } },
+    .{ .name = "v14", .value = .{ .int_t = 14 } },      .{ .name = "v15", .value = .{ .int_t = 15 } },
+    .{ .name = "v16", .value = .{ .int_t = 16 } },      .{ .name = "v17", .value = .{ .int_t = 17 } },
+    .{ .name = "v18", .value = .{ .int_t = 18 } },      .{ .name = "v19", .value = .{ .int_t = 19 } },
+    .{ .name = "v20", .value = .{ .int_t = 20 } },      .{ .name = "target_a", .value = .{ .int_t = 42 } },
+    .{ .name = "target_b", .value = .{ .int_t = 17 } }, .{ .name = "unused_c", .value = .{ .int_t = 99 } },
+};
 
 const cases = [_]Case{
     .{ .name = "literal_arith", .expr = "1 + 2 * 3 - 4 / 2 % 1 == 6" },
@@ -96,6 +118,8 @@ const cases = [_]Case{
     .{ .name = "ext_join_words", .expr = "words.join(',') != ''", .ext = .{ .strings = true } },
     .{ .name = "vm_arith_index_size", .expr = "(items[0] + items[1] * 3 - 1) % 7 == 6 && size(items) == 10 && size(name) == 20" },
     .{ .name = "vm_macro_loop_100", .expr = "items100.all(x, x > 0)" },
+    .{ .name = "var_many_bindings", .expr = "target_a > 10 && target_b < 50 || unused_c == 1", .vars = &many_bindings },
+    .{ .name = "map_large_lookup", .expr = "big_map.k15 == 15 && big_map['k18'] == 18 && has(big_map.k19)" },
 };
 
 /// Counting allocator: tracks allocation count and bytes.
