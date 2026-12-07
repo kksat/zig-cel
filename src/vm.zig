@@ -110,6 +110,10 @@ pub const Op = enum(u8) {
     index_const_str,
     /// a: non-negative list index. Pops operand; list indexing without pushing const.
     index_const_int,
+    /// a: const index (string key). Pops operand; map/list membership with pre-hashed string key.
+    in_const_str,
+    /// a: const-set pool index. Pops needle; O(1)/specialized membership in constant list.
+    in_const_set,
     /// a: function id, b: arity. Pops args; propagates error args.
     call,
     /// Specialized fast-path opcodes for hot standard operators (arity 2,
@@ -265,6 +269,37 @@ const LoopFrame = struct {
     saw_err: ErrInfo,
 };
 
+const ConstSet = struct {
+    ints: []i64 = &.{},
+    map: ?*const Map = null,
+    list: []const Value = &.{},
+    owned_entries: []Map.Entry = &.{},
+
+    fn deinit(self: ConstSet, alloc: std.mem.Allocator) void {
+        if (self.ints.len > 0) alloc.free(self.ints);
+        if (self.map) |m| {
+            if (m.index.len > 0) alloc.free(m.index);
+            alloc.destroy(@constCast(m));
+        }
+        if (self.owned_entries.len > 0) alloc.free(self.owned_entries);
+    }
+
+    inline fn contains(self: *const ConstSet, needle: Value) bool {
+        if (self.ints.len > 0 and needle == .int_t) {
+            const x = needle.int_t;
+            for (self.ints) |v| {
+                if (v == x) return true;
+            }
+            return false;
+        }
+        if (self.map) |m| return m.has(needle);
+        for (self.list) |item| {
+            if (Value.eql(needle, item)) return true;
+        }
+        return false;
+    }
+};
+
 pub const Program = struct {
     /// Allocator that owns the program (and run-state that persists across
     /// runs, e.g. expanded name candidates).
@@ -284,6 +319,7 @@ pub const Program = struct {
     macros: []MacroInfo,
     regexes: []*regex.Regex,
     formats: []ext.CompiledFormat,
+    const_sets: []ConstSet,
     n_locals: usize,
     max_arity: usize,
 
@@ -361,6 +397,8 @@ pub const Program = struct {
         alloc.free(prog.regexes);
         for (prog.formats) |cf| cf.deinit(alloc);
         alloc.free(prog.formats);
+        for (prog.const_sets) |cs| cs.deinit(alloc);
+        alloc.free(prog.const_sets);
         alloc.free(prog.stack);
         alloc.free(prog.stack_errs);
         alloc.free(prog.locals);
@@ -632,6 +670,58 @@ const Vm = struct {
                 }
                 vm.pushVal(.{ .int_t = @intCast(idx) });
                 try vm.callStdlibSlow(.index, 2);
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .in_const_str => {
+                const inst = insts[pc];
+                const key = consts[inst.a].string_t;
+                if (vm.err_mask == 0) {
+                    switch (stack[vm.sp - 1]) {
+                        .map_t => |m| {
+                            stack[vm.sp - 1] = .{ .bool_t = m.hasString(key, vm.prog.const_hashes[inst.a]) };
+                            pc += 1;
+                            continue :sw insts[pc].op;
+                        },
+                        .list_t => |l| {
+                            var found = false;
+                            for (l) |item| {
+                                if (item == .string_t and std.mem.eql(u8, item.string_t, key)) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            stack[vm.sp - 1] = .{ .bool_t = found };
+                            pc += 1;
+                            continue :sw insts[pc].op;
+                        },
+                        else => {},
+                    }
+                }
+                const container = vm.pop();
+                switch (container) {
+                    .err => vm.push(container),
+                    .val => |v| {
+                        vm.pushVal(.{ .string_t = key });
+                        vm.pushVal(v);
+                        try vm.callStdlibSlow(.in, 2);
+                    },
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .in_const_set => {
+                const set = &vm.prog.const_sets[insts[pc].a];
+                if (vm.err_mask == 0) {
+                    const needle = stack[vm.sp - 1];
+                    stack[vm.sp - 1] = .{ .bool_t = set.contains(needle) };
+                } else {
+                    const sv = vm.pop();
+                    switch (sv) {
+                        .err => vm.push(sv),
+                        .val => |v| vm.pushVal(.{ .bool_t = set.contains(v) }),
+                    }
+                }
                 pc += 1;
                 continue :sw insts[pc].op;
             },
@@ -2222,6 +2312,7 @@ pub const Compiler = struct {
     macros: std.ArrayList(MacroInfo),
     regexes: std.ArrayList(*regex.Regex),
     formats: std.ArrayList(ext.CompiledFormat),
+    const_sets: std.ArrayList(ConstSet),
     scope: std.ArrayList(ScopeEntry),
     n_locals: usize = 0,
     macro_depth: usize = 0,
@@ -2274,6 +2365,7 @@ pub const Compiler = struct {
             .macros = .empty,
             .regexes = .empty,
             .formats = .empty,
+            .const_sets = .empty,
             .scope = .empty,
             .fold_ctx = stdlib.Ctx.init(alloc),
             .fold_tags = fold_tags,
@@ -2332,6 +2424,55 @@ pub const Compiler = struct {
             if (std.mem.eql(u8, hf.name, name)) return @intCast(i);
         }
         return null;
+    }
+
+    fn addConstSet(c: *Compiler, list: []const Value) Error!u32 {
+        var cs = ConstSet{ .list = list };
+        // Small homogeneous int list: unrolled i64 scan.
+        if (list.len > 0 and list.len <= 8) {
+            var all_int = true;
+            for (list) |item| {
+                if (item != .int_t) {
+                    all_int = false;
+                    break;
+                }
+            }
+            if (all_int) {
+                const ints = c.alloc.alloc(i64, list.len) catch return error.OutOfMemory;
+                for (list, 0..) |item, i| ints[i] = item.int_t;
+                cs.ints = ints;
+            }
+        }
+        // Larger lists (or >4 non-int lists): build a compile-time hash set.
+        if (list.len > 8 or (cs.ints.len == 0 and list.len > 4)) {
+            var unique: std.ArrayList(Map.Entry) = .empty;
+            defer unique.deinit(c.alloc);
+            unique.ensureTotalCapacity(c.alloc, list.len) catch return error.OutOfMemory;
+            for (list) |item| {
+                var dup = false;
+                for (unique.items) |e| {
+                    if (Value.eql(e.key, item)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    unique.appendAssumeCapacity(.{ .key = item, .value = .{ .bool_t = true } });
+                }
+            }
+            const owned = unique.toOwnedSlice(c.alloc) catch return error.OutOfMemory;
+            const m = Map.init(c.alloc, owned) catch |e| switch (e) {
+                error.OutOfMemory => {
+                    c.alloc.free(owned);
+                    return error.OutOfMemory;
+                },
+                error.RepeatedKey => unreachable,
+            };
+            cs.map = m;
+            cs.owned_entries = owned;
+        }
+        try c.const_sets.append(c.alloc, cs);
+        return @intCast(c.const_sets.items.len - 1);
     }
 
     fn addRegex(c: *Compiler, pattern: []const u8) Error!?u32 {
@@ -2574,6 +2715,22 @@ pub const Compiler = struct {
             .call => {
                 const kids = c.tree.children(node);
                 const fid = stdlib.fnIdFromName(n.payload.str);
+                if (fid == .in and kids.len == 2) {
+                    if (c.constStringOf(kids[0])) |key| {
+                        const key_idx = try c.addConst(.{ .string_t = key });
+                        try c.emitNode(kids[1]);
+                        try c.emit(.{ .op = .in_const_str, .a = key_idx });
+                        return;
+                    }
+                    if (try c.tryFold(kids[1])) |rhs_val| {
+                        if (rhs_val == .list_t) {
+                            const set_idx = try c.addConstSet(rhs_val.list_t);
+                            try c.emitNode(kids[0]);
+                            try c.emit(.{ .op = .in_const_set, .a = set_idx });
+                            return;
+                        }
+                    }
+                }
                 if (fid == .index and kids.len == 2) {
                     if (c.constStringOf(kids[1])) |key| {
                         const key_idx = try c.addConst(.{ .string_t = key });
@@ -3229,6 +3386,7 @@ pub const Compiler = struct {
         prog.macros = c.macros.toOwnedSlice(alloc) catch return error.OutOfMemory;
         prog.regexes = c.regexes.toOwnedSlice(alloc) catch return error.OutOfMemory;
         prog.formats = c.formats.toOwnedSlice(alloc) catch return error.OutOfMemory;
+        prog.const_sets = c.const_sets.toOwnedSlice(alloc) catch return error.OutOfMemory;
         prog.n_locals = c.n_locals;
         prog.max_arity = @max(c.max_arity, 2);
 
@@ -3506,6 +3664,16 @@ const tests = struct {
         const mvars = [_]Binding{.{ .name = "m", .value = .{ .map_t = big } }};
         try check("m.k10 == 10 && m['k11'] == 11 && has(m.k9) && !has(m.nope)", "true", &mvars);
         try testing.expect((try evalToDisplay("m['nope']", &mvars)) == null);
+        // Pre-hashed in_const_str and compile-time ConstSet for `in [...]`.
+        try check("'k10' in m && !('nope' in m)", "true", &mvars);
+        const in_vars = [_]Binding{
+            .{ .name = "x", .value = .{ .int_t = 42 } },
+            .{ .name = "d", .value = .{ .double_t = 42.0 } },
+            .{ .name = "role", .value = .{ .string_t = "r9" } },
+        };
+        try check("x in [1, 42, 99] && d in [1, 42, 99] && !(5 in [1, 42, 99])", "true", &in_vars);
+        try check("role in ['r0','r1','r2','r3','r4','r5','r6','r7','r8','r9','r9','r10']", "true", &in_vars);
+        try check("!(role in ['r0','r1','r2','r3','r4','r5','r6','r7','r8','r10'])", "true", &in_vars);
     }
 
     test "vm comprehension fusion and constant macro folding" {
