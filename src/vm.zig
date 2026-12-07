@@ -25,6 +25,7 @@ const value_mod = @import("value.zig");
 const stdlib = @import("stdlib.zig");
 const regex = @import("regex.zig");
 const ext = @import("ext.zig");
+const strsearch = @import("strsearch.zig");
 
 pub const Value = value_mod.Value;
 pub const Map = value_mod.Map;
@@ -1114,7 +1115,7 @@ const Vm = struct {
                     const hay = a.val.string_t;
                     const needle = b.val.string_t;
                     const result = switch (fid) {
-                        .contains => needle.len == 0 or (needle.len <= hay.len and std.mem.indexOf(u8, hay, needle) != null),
+                        .contains => needle.len == 0 or (needle.len <= hay.len and strsearch.indexOf(hay, needle) != null),
                         .starts_with => std.mem.startsWith(u8, hay, needle),
                         .ends_with => std.mem.endsWith(u8, hay, needle),
                         else => unreachable,

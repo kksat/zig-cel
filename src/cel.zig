@@ -24,6 +24,7 @@ test {
     _ = @import("stdlib.zig");
     _ = @import("vm.zig");
     _ = @import("ext.zig");
+    _ = @import("strsearch.zig");
 }
 
 // Mirror of the README "As a library" example, so the documented snippet
