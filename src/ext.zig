@@ -786,6 +786,130 @@ fn reverse(c: *Ctx, args: []const Value) Error!Value {
 
 // ---- string.format (v2 semantics) ----
 
+pub const FormatOp = union(enum) {
+    literal: []const u8,
+    clause: struct { verb: u8, precision: u8, arg_idx: u16 },
+};
+
+pub const CompiledFormat = struct {
+    ops: []const FormatOp,
+    min_args: usize,
+    hint_len: usize,
+
+    pub fn deinit(self: CompiledFormat, alloc: std.mem.Allocator) void {
+        alloc.free(self.ops);
+    }
+};
+
+/// Pre-parse a constant format template at compile time. Returns `null` on
+/// any syntax error so runtime execution produces the exact same diagnostic.
+pub fn compileFormat(alloc: std.mem.Allocator, fmt_str: []const u8) error{OutOfMemory}!?CompiledFormat {
+    var ops: std.ArrayList(FormatOp) = .empty;
+    errdefer ops.deinit(alloc);
+    var arg_index: usize = 0;
+    var i: usize = 0;
+    while (i < fmt_str.len) {
+        const next_pct = std.mem.indexOfScalarPos(u8, fmt_str, i, '%') orelse {
+            try ops.append(alloc, .{ .literal = fmt_str[i..] });
+            break;
+        };
+        if (next_pct > i) {
+            try ops.append(alloc, .{ .literal = fmt_str[i..next_pct] });
+        }
+        i = next_pct;
+        if (i + 1 < fmt_str.len and fmt_str[i + 1] == '%') {
+            try ops.append(alloc, .{ .literal = "%" });
+            i += 2;
+            continue;
+        }
+        if (i + 1 >= fmt_str.len) {
+            ops.deinit(alloc);
+            return null;
+        }
+        if (arg_index > std.math.maxInt(u16)) {
+            ops.deinit(alloc);
+            return null;
+        }
+        var j: usize = i + 1;
+        var precision: u8 = 6;
+        if (j < fmt_str.len and fmt_str[j] == '.') {
+            j += 1;
+            const digits_start = j;
+            while (j < fmt_str.len and fmt_str[j] >= '0' and fmt_str[j] <= '9') j += 1;
+            if (j == digits_start) {
+                ops.deinit(alloc);
+                return null;
+            }
+            const p = std.fmt.parseInt(usize, fmt_str[digits_start..j], 10) catch {
+                ops.deinit(alloc);
+                return null;
+            };
+            if (p > 100) {
+                ops.deinit(alloc);
+                return null;
+            }
+            precision = @intCast(p);
+        }
+        if (j >= fmt_str.len) {
+            ops.deinit(alloc);
+            return null;
+        }
+        const verb = fmt_str[j];
+        switch (verb) {
+            's', 'd', 'f', 'e', 'b', 'x', 'X', 'o' => {},
+            else => {
+                ops.deinit(alloc);
+                return null;
+            },
+        }
+        try ops.append(alloc, .{ .clause = .{
+            .verb = verb,
+            .precision = precision,
+            .arg_idx = @intCast(arg_index),
+        } });
+        i = j + 1;
+        arg_index += 1;
+    }
+    return .{
+        .ops = try ops.toOwnedSlice(alloc),
+        .min_args = arg_index,
+        .hint_len = fmt_str.len + arg_index * 16,
+    };
+}
+
+/// Execute a pre-compiled format template against `fmt_args`.
+pub fn runCompiledFormat(c: *Ctx, cf: *const CompiledFormat, fmt_args: []const Value) Error!Value {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(c.alloc);
+    out.ensureTotalCapacity(c.alloc, cf.hint_len + 16) catch return error.OutOfMemory;
+    for (cf.ops) |op| {
+        switch (op) {
+            .literal => |lit| out.appendSlice(c.alloc, lit) catch return error.OutOfMemory,
+            .clause => |cl| {
+                if (cl.arg_idx >= fmt_args.len) {
+                    return c.fail("index {d} out of range", .{cl.arg_idx});
+                }
+                const arg = fmt_args[cl.arg_idx];
+                switch (cl.verb) {
+                    's' => if (arg == .string_t) {
+                        out.appendSlice(c.alloc, arg.string_t) catch return error.OutOfMemory;
+                    } else {
+                        try formatStringV2(c, arg, &out);
+                    },
+                    'd' => try formatDecimalV2(c, arg, &out),
+                    'f' => try formatFixedV2(c, arg, cl.precision, &out),
+                    'e' => try formatScientificV2(c, arg, cl.precision, &out),
+                    'b' => try formatBinaryV2(c, arg, &out),
+                    'x', 'X' => try formatHexV2(c, arg, cl.verb == 'X', &out),
+                    'o' => try formatOctalV2(c, arg, &out),
+                    else => unreachable,
+                }
+            },
+        }
+    }
+    return .{ .string_t = out.items };
+}
+
 fn format(c: *Ctx, args: []const Value) Error!Value {
     if (args.len != 2) return c.noOverload(.ext_format, args);
     const fmt_str = argString(args, 0) orelse return c.noOverload(.ext_format, args);
@@ -959,14 +1083,33 @@ fn appendHexBytes(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const 
 
 fn appendInt(alloc: std.mem.Allocator, out: *std.ArrayList(u8), x: i64) Error!void {
     var buf: [24]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable;
-    out.appendSlice(alloc, s) catch return error.OutOfMemory;
+    var i: usize = buf.len;
+    const neg = x < 0;
+    var v: u64 = if (neg) @as(u64, 0) -% @as(u64, @bitCast(x)) else @intCast(x);
+    while (true) {
+        i -= 1;
+        buf[i] = @intCast('0' + v % 10);
+        v /= 10;
+        if (v == 0) break;
+    }
+    if (neg) {
+        i -= 1;
+        buf[i] = '-';
+    }
+    out.appendSlice(alloc, buf[i..]) catch return error.OutOfMemory;
 }
 
 fn appendUint(alloc: std.mem.Allocator, out: *std.ArrayList(u8), x: u64) Error!void {
     var buf: [24]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable;
-    out.appendSlice(alloc, s) catch return error.OutOfMemory;
+    var i: usize = buf.len;
+    var v: u64 = x;
+    while (true) {
+        i -= 1;
+        buf[i] = @intCast('0' + v % 10);
+        v /= 10;
+        if (v == 0) break;
+    }
+    out.appendSlice(alloc, buf[i..]) catch return error.OutOfMemory;
 }
 
 fn appendShortestDouble(alloc: std.mem.Allocator, out: *std.ArrayList(u8), d: f64) !void {
@@ -1247,7 +1390,151 @@ const ExactMode = enum { fixed, scientific };
 
 /// Format a finite double exactly like Go's strconv.FormatFloat(v, 'f'/'e',
 /// precision, 64): round-half-even on the exact decimal expansion.
+/// Fast-paths exact u64 decimals in fixed mode using a 64-byte stack buffer
+/// so ordinary doubles (e.g. `1.5`, `42.25`) avoid initializing the 800-byte
+/// `ExactDecimal` struct.
 fn formatDoubleExact(alloc: std.mem.Allocator, out: *std.ArrayList(u8), d: f64, precision: usize, mode: ExactMode) !void {
+    if (mode == .fixed and precision <= 16) {
+        const neg = d < 0 or (d == 0 and std.math.signbit(d));
+        const bits: u64 = @bitCast(d);
+        const biased: i32 = @intCast((bits >> 52) & 0x7FF);
+        const mant = bits & ((1 << 52) - 1);
+        var m: u64 = if (biased == 0) mant else (mant | (1 << 52));
+        var e: i32 = if (biased == 0) -1074 else biased - 1075;
+        if (m == 0) {
+            var buf: [24]u8 = undefined;
+            var pos: usize = 0;
+            if (neg) {
+                buf[pos] = '-';
+                pos += 1;
+            }
+            buf[pos] = '0';
+            pos += 1;
+            if (precision > 0) {
+                buf[pos] = '.';
+                pos += 1;
+                @memset(buf[pos .. pos + precision], '0');
+                pos += precision;
+            }
+            try out.appendSlice(alloc, buf[0..pos]);
+            return;
+        }
+        const tz: u6 = @intCast(@ctz(m));
+        m >>= tz;
+        e += tz;
+        const pow5 = [_]u64{
+            1,     5,      25,      125,     625,      3125,      15625,
+            78125, 390625, 1953125, 9765625, 48828125, 244140625, 1220703125,
+        };
+        var fast_val: ?u64 = null;
+        var scale_neg: i32 = 0;
+        if (e >= 0 and e <= 63 and @clz(m) >= @as(u7, @intCast(e))) {
+            fast_val = m << @as(u6, @intCast(e));
+            scale_neg = 0;
+        } else if (e < 0 and -e <= 13) {
+            const k: usize = @intCast(-e);
+            const mul = @mulWithOverflow(m, pow5[k]);
+            if (mul[1] == 0) {
+                fast_val = mul[0];
+                scale_neg = @intCast(k);
+            }
+        }
+        if (fast_val) |val_in| {
+            var digits: [24]u8 = undefined;
+            var v = val_in;
+            var n_digits: usize = 0;
+            while (true) {
+                digits[n_digits] = @intCast('0' + v % 10);
+                n_digits += 1;
+                v /= 10;
+                if (v == 0) break;
+            }
+            std.mem.reverse(u8, digits[0..n_digits]);
+            var point: i32 = @as(i32, @intCast(n_digits)) - scale_neg;
+            if (point >= 0) {
+                const cut_i: i64 = @as(i64, @intCast(precision)) + point;
+                if (cut_i >= 0 and cut_i < @as(i64, @intCast(n_digits))) {
+                    const cut: usize = @intCast(cut_i);
+                    const dropped = digits[cut..n_digits];
+                    n_digits = cut;
+                    const first = dropped[0];
+                    var round_up = false;
+                    if (first > '5') {
+                        round_up = true;
+                    } else if (first == '5') {
+                        var rest_nonzero = false;
+                        for (dropped[1..]) |ch| {
+                            if (ch != '0') {
+                                rest_nonzero = true;
+                                break;
+                            }
+                        }
+                        if (rest_nonzero) {
+                            round_up = true;
+                        } else {
+                            const last_kept: u8 = if (cut > 0) digits[cut - 1] else '0';
+                            round_up = (last_kept - '0') % 2 == 1;
+                        }
+                    }
+                    if (round_up) {
+                        var ci = cut;
+                        var carried = false;
+                        while (ci > 0) {
+                            ci -= 1;
+                            if (digits[ci] == '9') {
+                                digits[ci] = '0';
+                            } else {
+                                digits[ci] += 1;
+                                carried = true;
+                                break;
+                            }
+                        }
+                        if (!carried) {
+                            std.mem.copyBackwards(u8, digits[1 .. n_digits + 1], digits[0..n_digits]);
+                            digits[0] = '1';
+                            n_digits += 1;
+                            point += 1;
+                        }
+                    }
+                }
+                var buf: [64]u8 = undefined;
+                var pos: usize = 0;
+                if (neg) {
+                    buf[pos] = '-';
+                    pos += 1;
+                }
+                const pt: usize = @intCast(point);
+                if (pt == 0) {
+                    buf[pos] = '0';
+                    pos += 1;
+                } else {
+                    const copy_n = @min(pt, n_digits);
+                    @memcpy(buf[pos .. pos + copy_n], digits[0..copy_n]);
+                    pos += copy_n;
+                    if (pt > copy_n) {
+                        @memset(buf[pos .. pos + (pt - copy_n)], '0');
+                        pos += pt - copy_n;
+                    }
+                }
+                if (precision > 0) {
+                    buf[pos] = '.';
+                    pos += 1;
+                    var j: usize = 0;
+                    while (j < precision) : (j += 1) {
+                        const idx = pt + j;
+                        buf[pos] = if (idx < n_digits) digits[idx] else '0';
+                        pos += 1;
+                    }
+                }
+                try out.appendSlice(alloc, buf[0..pos]);
+                return;
+            }
+        }
+    }
+    return formatDoubleSlow(alloc, out, d, precision, mode);
+}
+
+noinline fn formatDoubleSlow(alloc: std.mem.Allocator, out: *std.ArrayList(u8), d: f64, precision: usize, mode: ExactMode) !void {
     var ed = ExactDecimal.fromDouble(d);
 
     if (mode == .fixed) {
