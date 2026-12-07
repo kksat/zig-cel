@@ -557,9 +557,10 @@ pub const Regex = struct {
     /// Pure-literal fast path when the pattern is just optional `^` + literal
     /// bytes + optional `$` (dispatches directly to `std.mem` SIMD ops).
     literal: ?LiteralFast = null,
-    /// Single required starting byte for unanchored patterns (enables
-    /// `memchr` skipping when the lazy DFA is in its idle start state).
-    start_byte: ?u8 = null,
+    /// Required starting literal prefix for unanchored patterns (enables
+    /// SIMD substring prefiltering when the lazy DFA is in its idle start state).
+    start_prefix: [32]u8 = undefined,
+    start_prefix_len: u8 = 0,
     /// True when the NFA has no word-boundary assertions and can run the
     /// byte-class lazy DFA.
     dfa_eligible: bool = false,
@@ -662,16 +663,23 @@ pub const Regex = struct {
                 break;
             }
         }
-        const start_byte: ?u8 = if (entry == 0 and pat_start < prog.len)
-            singleByteOf(prog[pat_start])
-        else
-            null;
+        var start_prefix: [32]u8 = undefined;
+        var start_prefix_len: u8 = 0;
+        if (entry == 0 and lit == null) {
+            var pc: usize = pat_start;
+            while (pc < prog.len and start_prefix_len < start_prefix.len) : (pc += 1) {
+                const b = singleByteOf(prog[pc]) orelse break;
+                start_prefix[start_prefix_len] = b;
+                start_prefix_len += 1;
+            }
+        }
         return .{
             .pattern = pattern,
             .prog = prog,
             .entry = entry,
             .literal = lit,
-            .start_byte = start_byte,
+            .start_prefix = start_prefix,
+            .start_prefix_len = start_prefix_len,
             .dfa_eligible = lit == null and !has_wb,
             .owner = alloc,
         };
@@ -698,23 +706,28 @@ pub const Regex = struct {
         r.scratch = null;
     }
 
-    /// Bounded byte-class lazy DFA. States are memoized on demand up to
-    /// `max_states`; exceeding the cap falls back to the Pike VM, preserving
-    /// guaranteed linear-time matching.
+    /// Bounded direct-indexed lazy DFA. States are 1-byte ids in `0..251`
+    /// with 256-byte direct rows (`trans[(state << 8) | byte]`) so the hot
+    /// loop performs a single table lookup and a single sentinel check per
+    /// byte with zero multiplication or byte-class indirection. Rows are
+    /// allocated lazily in chunks; exceeding `max_states` falls back to the
+    /// Pike VM, preserving guaranteed linear-time matching.
     const LazyDfa = struct {
-        const max_states: u16 = 256;
-        const unknown_state: u16 = 0xFFFD;
-        const dead_state: u16 = 0xFFFE;
-        const match_state: u16 = 0xFFFF;
+        const max_states: u16 = 252;
+        const special_min: u8 = 253;
+        const unknown_state: u8 = 253;
+        const dead_state: u8 = 254;
+        const match_state: u8 = 255;
 
         byte_class: [256]u8,
         class_rep: [256]u8,
         num_classes: u16,
         match_empty: bool,
-        start_state: u16,
+        start_state: u8,
         n_states: u16 = 0,
-        /// Flat transition table: `trans[state * num_classes + cls]`.
-        trans: []u16,
+        cap_states: u16 = 0,
+        /// Direct 256-entry transition rows: `trans[(state << 8) | byte]`.
+        trans: []u8,
         /// Whether reaching end-of-input in `state` accepts (via `.eol`).
         accept_eol: [max_states]bool = @splat(false),
         /// Stored sorted consuming NFA PCs per DFA state (for lazy expansion).
@@ -770,7 +783,8 @@ pub const Regex = struct {
                     class_rep[c] = b;
                 }
             }
-            const trans = try alloc.alloc(u16, @as(usize, max_states) * @as(usize, num_classes));
+            const init_cap: u16 = 16;
+            const trans = try alloc.alloc(u8, @as(usize, init_cap) * 256);
             errdefer alloc.free(trans);
             const seen = try alloc.alloc(u32, r.prog.len);
             errdefer alloc.free(seen);
@@ -784,6 +798,7 @@ pub const Regex = struct {
                 .num_classes = num_classes,
                 .match_empty = false,
                 .start_state = dead_state,
+                .cap_states = init_cap,
                 .trans = trans,
                 .seen = seen,
                 .tmp_pcs = tmp_pcs,
@@ -944,7 +959,7 @@ pub const Regex = struct {
             return .{ .pcs = d.tmp_pcs[0..count], .matched = matched, .accept_eol = accept_eol };
         }
 
-        fn internState(d: *LazyDfa, alloc: std.mem.Allocator, pcs: []const u32, accept_eol: bool) ?u16 {
+        fn internState(d: *LazyDfa, alloc: std.mem.Allocator, pcs: []const u32, accept_eol: bool) ?u8 {
             if (pcs.len == 0 and !accept_eol) return dead_state;
             var h: u64 = if (accept_eol) 0x9E3779B97F4A7C15 else 0x517CC1B727220A95;
             for (pcs) |pc| h = (h ^ pc) *% 0x100000001B3;
@@ -955,21 +970,26 @@ pub const Regex = struct {
                 }
             }
             if (d.n_states >= max_states) return null;
-            const id = d.n_states;
+            if (d.n_states >= d.cap_states) {
+                const new_cap: u16 = @min(max_states, d.cap_states * 2);
+                d.trans = alloc.realloc(d.trans, @as(usize, new_cap) * 256) catch return null;
+                d.cap_states = new_cap;
+            }
+            const id: u8 = @intCast(d.n_states);
             const off: u32 = @intCast(d.pcs_pool.items.len);
             d.pcs_pool.appendSlice(alloc, pcs) catch return null;
             d.state_off[id] = off;
             d.state_len[id] = @intCast(pcs.len);
             d.state_hash[id] = h;
             d.accept_eol[id] = accept_eol;
-            const stride: usize = d.num_classes;
-            @memset(d.trans[@as(usize, id) * stride ..][0..stride], unknown_state);
+            @memset(d.trans[@as(usize, id) << 8 ..][0..256], unknown_state);
             d.n_states += 1;
             return id;
         }
 
-        fn computeNext(d: *LazyDfa, r: *const Regex, state: u16, cls: u8) ?u16 {
+        fn computeNext(d: *LazyDfa, r: *const Regex, state: u8, byte: u8) ?u8 {
             const alloc = r.owner orelse return null;
+            const cls = d.byte_class[byte];
             const rep = d.class_rep[cls];
             const src_pcs = d.pcs_pool.items[d.state_off[state]..][0..d.state_len[state]];
             var next_seeds: [512]u32 = undefined;
@@ -982,11 +1002,14 @@ pub const Regex = struct {
                 }
             }
             const res = d.closure(r, next_seeds[0..n_seeds], false, false);
-            const next_id: u16 = if (res.matched)
+            const next_id: u8 = if (res.matched)
                 match_state
             else
                 (d.internState(alloc, res.pcs, res.accept_eol) orelse return null);
-            d.trans[@as(usize, state) * @as(usize, d.num_classes) + cls] = next_id;
+            const row = d.trans[@as(usize, state) << 8 ..][0..256];
+            for (0..256) |bi| {
+                if (d.byte_class[bi] == cls) row[bi] = next_id;
+            }
             return next_id;
         }
     };
@@ -1042,26 +1065,65 @@ pub const Regex = struct {
             if (r.ensureDfa()) |d| {
                 if (input.len == 0) return d.match_empty;
                 var state = d.start_state;
-                if (state == LazyDfa.match_state) return true;
-                if (state == LazyDfa.dead_state) return false;
-                const stride: usize = d.num_classes;
-                const trans = d.trans;
-                const bclass = &d.byte_class;
-                const skip_byte: ?u8 = if (r.start_byte != null and !d.accept_eol[state]) r.start_byte else null;
+                if (state >= LazyDfa.special_min) return state == LazyDfa.match_state;
+                var trans = d.trans;
                 var sp: usize = 0;
-                while (sp < input.len) {
-                    if (skip_byte) |b0| {
+                if (r.start_prefix_len > 0 and !d.accept_eol[state]) {
+                    const prefix = r.start_prefix[0..r.start_prefix_len];
+                    while (sp < input.len) {
                         if (state == 0) {
-                            sp = std.mem.indexOfScalarPos(u8, input, sp, b0) orelse return false;
+                            sp = strsearch.indexOfPos(input, sp, prefix) orelse return false;
                         }
+                        var next = trans[(@as(usize, state) << 8) | input[sp]];
+                        if (next >= LazyDfa.special_min) {
+                            if (next == LazyDfa.unknown_state) {
+                                next = d.computeNext(r, state, input[sp]) orelse return r.matchesPike(input);
+                                trans = d.trans;
+                            }
+                            if (next == LazyDfa.match_state) return true;
+                            if (next == LazyDfa.dead_state) return false;
+                        }
+                        state = next;
+                        sp += 1;
                     }
-                    const cls = bclass[input[sp]];
-                    var next = trans[@as(usize, state) * stride + cls];
-                    if (next == LazyDfa.unknown_state) {
-                        next = d.computeNext(r, state, cls) orelse return r.matchesPike(input);
+                    return d.accept_eol[state];
+                }
+                while (sp < input.len) {
+                    // 4x-unrolled hot transition loop: single lookup + single sentinel check per byte.
+                    while (sp + 4 <= input.len) {
+                        const s1 = trans[(@as(usize, state) << 8) | input[sp]];
+                        if (s1 >= LazyDfa.special_min) break;
+                        const s2 = trans[(@as(usize, s1) << 8) | input[sp + 1]];
+                        if (s2 >= LazyDfa.special_min) {
+                            state = s1;
+                            sp += 1;
+                            break;
+                        }
+                        const s3 = trans[(@as(usize, s2) << 8) | input[sp + 2]];
+                        if (s3 >= LazyDfa.special_min) {
+                            state = s2;
+                            sp += 2;
+                            break;
+                        }
+                        const s4 = trans[(@as(usize, s3) << 8) | input[sp + 3]];
+                        if (s4 >= LazyDfa.special_min) {
+                            state = s3;
+                            sp += 3;
+                            break;
+                        }
+                        state = s4;
+                        sp += 4;
                     }
-                    if (next == LazyDfa.match_state) return true;
-                    if (next == LazyDfa.dead_state) return false;
+                    if (sp >= input.len) break;
+                    var next = trans[(@as(usize, state) << 8) | input[sp]];
+                    if (next >= LazyDfa.special_min) {
+                        if (next == LazyDfa.unknown_state) {
+                            next = d.computeNext(r, state, input[sp]) orelse return r.matchesPike(input);
+                            trans = d.trans;
+                        }
+                        if (next == LazyDfa.match_state) return true;
+                        if (next == LazyDfa.dead_state) return false;
+                    }
                     state = next;
                     sp += 1;
                 }
