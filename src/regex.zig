@@ -16,6 +16,7 @@
 //! individually (documented limitation for exact character-count patterns).
 
 const std = @import("std");
+const strsearch = @import("strsearch.zig");
 
 pub const Error = error{ InvalidPattern, TooComplex, OutOfMemory };
 
@@ -1034,7 +1035,7 @@ pub const Regex = struct {
             if (lit.anchored_start and lit.anchored_end) return std.mem.eql(u8, input, pat);
             if (lit.anchored_start) return std.mem.startsWith(u8, input, pat);
             if (lit.anchored_end) return std.mem.endsWith(u8, input, pat);
-            return pat.len == 0 or std.mem.indexOf(u8, input, pat) != null;
+            return pat.len == 0 or strsearch.indexOf(input, pat) != null;
         }
         if (r.prog.len == 0) return false;
         if (r.dfa_eligible) {

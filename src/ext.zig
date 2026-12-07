@@ -20,6 +20,7 @@ const std = @import("std");
 const value_mod = @import("value.zig");
 const time = @import("time.zig");
 const stdlib = @import("stdlib.zig");
+const strsearch = @import("strsearch.zig");
 
 pub const Value = value_mod.Value;
 pub const Map = value_mod.Map;
@@ -487,19 +488,19 @@ fn indexOf(c: *Ctx, args: []const Value, last: bool) Error!Value {
         const off: usize = if (has_offset) @intCast(offset) else 0;
         const boff = if (off == 0) 0 else (byteOffsetOf(s, off) orelse return c.fail("index out of range: {d}", .{offset}));
         if (boff >= s.len) return .{ .int_t = -1 };
-        const found = std.mem.indexOfPos(u8, s, boff, sub) orelse return .{ .int_t = -1 };
+        const found = strsearch.indexOfPos(s, boff, sub) orelse return .{ .int_t = -1 };
         return .{ .int_t = @intCast(off + countCodePoints(s[boff..found])) };
     }
 
     if (!has_offset) {
-        const found = std.mem.lastIndexOf(u8, s, sub) orelse return .{ .int_t = -1 };
+        const found = strsearch.lastIndexOf(s, sub) orelse return .{ .int_t = -1 };
         return .{ .int_t = @intCast(countCodePoints(s[0..found])) };
     }
     const off: usize = @intCast(offset);
     const boff = byteOffsetOf(s, off) orelse return c.fail("index out of range: {d}", .{offset});
     if (boff >= s.len) return .{ .int_t = -1 };
     const limit = @min(s.len, boff + sub.len);
-    const found = std.mem.lastIndexOf(u8, s[0..limit], sub) orelse return .{ .int_t = -1 };
+    const found = strsearch.lastIndexOf(s[0..limit], sub) orelse return .{ .int_t = -1 };
     return .{ .int_t = @intCast(countCodePoints(s[0..found])) };
 }
 
@@ -562,7 +563,7 @@ fn split(c: *Ctx, args: []const Value) Error!Value {
         var overflow = false;
         while (true) {
             if (n > 0 and @as(i64, @intCast(count)) + 1 == n) break;
-            const idx = std.mem.indexOf(u8, rest, sep) orelse break;
+            const idx = strsearch.indexOf(rest, sep) orelse break;
             if (count < stack_buf.len) {
                 stack_buf[count] = .{ .string_t = rest[0..idx] };
                 rest = rest[idx + sep.len ..];
@@ -585,7 +586,7 @@ fn split(c: *Ctx, args: []const Value) Error!Value {
         var count_i: i64 = @intCast(count);
         while (true) {
             if (n > 0 and count_i + 1 == n) break;
-            const idx = std.mem.indexOf(u8, rest, sep) orelse break;
+            const idx = strsearch.indexOf(rest, sep) orelse break;
             parts.append(c.alloc, .{ .string_t = rest[0..idx] }) catch return error.OutOfMemory;
             rest = rest[idx + sep.len ..];
             count_i += 1;
@@ -1403,7 +1404,7 @@ fn replaceImpl(c: *Ctx, s: []const u8, old: []const u8, new: []const u8, limit: 
     var rest = s;
     var count: i64 = 0;
     while (limit < 0 or count < limit) {
-        const idx = std.mem.indexOf(u8, rest, old) orelse break;
+        const idx = strsearch.indexOf(rest, old) orelse break;
         out.appendSlice(c.alloc, rest[0..idx]) catch return error.OutOfMemory;
         out.appendSlice(c.alloc, new) catch return error.OutOfMemory;
         rest = rest[idx + old.len ..];

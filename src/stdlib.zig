@@ -8,6 +8,7 @@ const value_mod = @import("value.zig");
 const time = @import("time.zig");
 const regex = @import("regex.zig");
 const ext = @import("ext.zig");
+const strsearch = @import("strsearch.zig");
 
 pub const Value = value_mod.Value;
 pub const Map = value_mod.Map;
@@ -660,7 +661,7 @@ fn contains(c: *Ctx, args: []const Value) Error!Value {
     const needle = args[1].string_t;
     if (needle.len == 0) return .{ .bool_t = true };
     if (needle.len > hay.len) return .{ .bool_t = false };
-    return .{ .bool_t = std.mem.indexOf(u8, hay, needle) != null };
+    return .{ .bool_t = strsearch.indexOf(hay, needle) != null };
 }
 
 fn startsEndsWith(c: *Ctx, args: []const Value, starts: bool) Error!Value {
