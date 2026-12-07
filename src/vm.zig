@@ -150,6 +150,10 @@ pub const Op = enum(u8) {
     call_host,
     /// a: regex pool index. Pops input string.
     matches_const,
+    /// Pre-compiled constant string.format: a = format pool index, b = unboxed arg count.
+    format_const_args,
+    /// Pre-compiled constant string.format: a = format pool index; pops arg list.
+    format_const_list,
     /// a: target.
     jump,
     /// Ternary: pops condition. a: then, b: else, c: end (error path).
@@ -279,6 +283,7 @@ pub const Program = struct {
     chain_abs: []bool,
     macros: []MacroInfo,
     regexes: []*regex.Regex,
+    formats: []ext.CompiledFormat,
     n_locals: usize,
     max_arity: usize,
 
@@ -354,6 +359,8 @@ pub const Program = struct {
             alloc.destroy(re);
         }
         alloc.free(prog.regexes);
+        for (prog.formats) |cf| cf.deinit(alloc);
+        alloc.free(prog.formats);
         alloc.free(prog.stack);
         alloc.free(prog.stack_errs);
         alloc.free(prog.locals);
@@ -1046,6 +1053,16 @@ const Vm = struct {
                         },
                     }
                 }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .format_const_args => {
+                try vm.doFormatConstArgs(insts[pc]);
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .format_const_list => {
+                try vm.doFormatConstList(insts[pc]);
                 pc += 1;
                 continue :sw insts[pc].op;
             },
@@ -1809,6 +1826,60 @@ const Vm = struct {
         try vm.callStdlibSlow(fid, arity);
     }
 
+    fn doFormatConstArgs(vm: *Vm, inst: Inst) RunError!void {
+        const arity: usize = inst.b;
+        const base = vm.sp - arity;
+        if (vm.err_mask != 0) {
+            var failed: ?ErrInfo = null;
+            for (0..arity) |i| {
+                const slot = base + i;
+                if (vm.slotIsErr(slot)) {
+                    if (failed == null) failed = vm.prog.stack_errs[slot].info;
+                    vm.clearErrSlot(slot);
+                }
+            }
+            if (failed) |f| {
+                vm.sp = base;
+                vm.pushErrInfo(f);
+                return;
+            }
+        }
+        const args = vm.prog.stack[base..vm.sp];
+        vm.sp = base;
+        const cf = &vm.prog.formats[inst.a];
+        const result = ext.runCompiledFormat(&vm.ctx, cf, args) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Eval => {
+                vm.pushCtxError();
+                return;
+            },
+        };
+        vm.pushVal(result);
+    }
+
+    fn doFormatConstList(vm: *Vm, inst: Inst) RunError!void {
+        const list_sv = vm.pop();
+        switch (list_sv) {
+            .err => vm.push(list_sv),
+            .val => |v| {
+                if (v != .list_t) {
+                    _ = vm.ctx.noOverload(.ext_format, &.{ .{ .string_t = "" }, v }) catch {};
+                    vm.pushCtxError();
+                    return;
+                }
+                const cf = &vm.prog.formats[inst.a];
+                const result = ext.runCompiledFormat(&vm.ctx, cf, v.list_t) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Eval => {
+                        vm.pushCtxError();
+                        return;
+                    },
+                };
+                vm.pushVal(result);
+            },
+        }
+    }
+
     /// Invoke a host-provided function. Error-argument propagation and
     /// error-value semantics mirror the standard call path: host errors
     /// (error.Eval via ctx.fail/noOverloadNamed) become absorbable error
@@ -2150,6 +2221,7 @@ pub const Compiler = struct {
     chain_abs: std.ArrayList(bool),
     macros: std.ArrayList(MacroInfo),
     regexes: std.ArrayList(*regex.Regex),
+    formats: std.ArrayList(ext.CompiledFormat),
     scope: std.ArrayList(ScopeEntry),
     n_locals: usize = 0,
     macro_depth: usize = 0,
@@ -2201,6 +2273,7 @@ pub const Compiler = struct {
             .chain_abs = .empty,
             .macros = .empty,
             .regexes = .empty,
+            .formats = .empty,
             .scope = .empty,
             .fold_ctx = stdlib.Ctx.init(alloc),
             .fold_tags = fold_tags,
@@ -2565,6 +2638,29 @@ pub const Compiler = struct {
                             if (elems.len > c.max_arity) c.max_arity = elems.len;
                             try c.emit(.{ .op = .call, .a = @backingInt(fid), .b = @intCast(elems.len) });
                             c.pushDepth();
+                            return;
+                        }
+                    }
+                }
+                if (fid == .ext_format and c.options.ext.strings and kids.len == 2) {
+                    if (c.constStringOf(kids[0])) |fmt_str| {
+                        if (try ext.compileFormat(c.alloc, fmt_str)) |cf| {
+                            const fmt_idx: u32 = @intCast(c.formats.items.len);
+                            try c.formats.append(c.alloc, cf);
+                            const arg_node = c.tree.nodes[kids[1]];
+                            if (arg_node.kind == .list) {
+                                const elems = c.tree.children(kids[1]);
+                                if (elems.len <= std.math.maxInt(u16)) {
+                                    for (elems) |e| try c.emitNode(e);
+                                    c.popDepth(elems.len);
+                                    if (elems.len > c.max_arity) c.max_arity = elems.len;
+                                    try c.emit(.{ .op = .format_const_args, .a = fmt_idx, .b = @intCast(elems.len) });
+                                    c.pushDepth();
+                                    return;
+                                }
+                            }
+                            try c.emitNode(kids[1]);
+                            try c.emit(.{ .op = .format_const_list, .a = fmt_idx });
                             return;
                         }
                     }
@@ -3132,6 +3228,7 @@ pub const Compiler = struct {
         prog.chain_abs = c.chain_abs.toOwnedSlice(alloc) catch return error.OutOfMemory;
         prog.macros = c.macros.toOwnedSlice(alloc) catch return error.OutOfMemory;
         prog.regexes = c.regexes.toOwnedSlice(alloc) catch return error.OutOfMemory;
+        prog.formats = c.formats.toOwnedSlice(alloc) catch return error.OutOfMemory;
         prog.n_locals = c.n_locals;
         prog.max_arity = @max(c.max_arity, 2);
 
