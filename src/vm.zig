@@ -108,6 +108,8 @@ pub const Op = enum(u8) {
     select_test,
     /// a: const index (string key). Pops operand; map indexing with pre-hashed string key.
     index_const_str,
+    /// a: non-negative list index. Pops operand; list indexing without pushing const.
+    index_const_int,
     /// a: function id, b: arity. Pops args; propagates error args.
     call,
     /// Specialized fast-path opcodes for hot standard operators (arity 2,
@@ -125,9 +127,24 @@ pub const Op = enum(u8) {
     ge_op,
     index_op,
     size_op,
-    /// Fused comparison: local[a] <c: FnId> const[b] or local[b].
+    /// Fused comparison: local[b] <c: FnId> const[a] or local[a].
     cmp_local_const,
     cmp_local_local,
+    /// Fused comparison: var[b] <c: FnId> const[a] or var[a].
+    cmp_var_const,
+    cmp_var_var,
+    /// Fused comparison: stack_top <c: FnId> const[a].
+    cmp_const,
+    /// Fused arithmetic: local[b] <c: FnId> const[a] or stack_top <c: FnId> const[a].
+    arith_local_const,
+    arith_const,
+    /// Fused string prefix/suffix/substring against constant string `consts[a]`.
+    starts_with_const,
+    ends_with_const,
+    contains_const,
+    /// Fast math bitwise op (c: FnId): stack_top <op> const[a] or stack[sp-2] <op> stack[sp-1].
+    bit_const_op,
+    bit_op,
     /// a: host function index, b: arity. Pops args; propagates error
     /// args; invokes the registered host function.
     call_host,
@@ -555,6 +572,21 @@ const Vm = struct {
                 pc += 1;
                 continue :sw insts[pc].op;
             },
+            .index_const_int => {
+                const idx = insts[pc].a;
+                if (vm.err_mask == 0 and stack[vm.sp - 1] == .list_t) {
+                    const l = stack[vm.sp - 1].list_t;
+                    if (idx < l.len) {
+                        stack[vm.sp - 1] = l[idx];
+                        pc += 1;
+                        continue :sw insts[pc].op;
+                    }
+                }
+                vm.pushVal(.{ .int_t = @intCast(idx) });
+                try vm.callStdlibSlow(.index, 2);
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
             .call => {
                 try vm.doCall(insts[pc]);
                 pc += 1;
@@ -758,6 +790,192 @@ const Vm = struct {
                 const rhs = if (op == .cmp_local_const) consts[inst.a] else locals[inst.a];
                 const fid: stdlib.FnId = @fromBackingInt(inst.c);
                 vm.push(try vm.evalCmpValues(fid, lhs, rhs));
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .cmp_var_const => {
+                const inst = insts[pc];
+                const lhs_sv = vm.getVar(inst.b);
+                const rhs = consts[inst.a];
+                const fid: stdlib.FnId = @fromBackingInt(inst.c);
+                if (lhs_sv == .val and lhs_sv.val == .int_t and rhs == .int_t) {
+                    const x = lhs_sv.val.int_t;
+                    const y = rhs.int_t;
+                    const res = switch (fid) {
+                        .eq => x == y,
+                        .ne => x != y,
+                        .lt => x < y,
+                        .le => x <= y,
+                        .gt => x > y,
+                        .ge => x >= y,
+                        else => unreachable,
+                    };
+                    vm.pushVal(.{ .bool_t = res });
+                } else if (lhs_sv == .err) {
+                    vm.push(lhs_sv);
+                } else {
+                    vm.push(try vm.evalCmpSlow(fid, lhs_sv.val, rhs));
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .cmp_var_var => {
+                const inst = insts[pc];
+                const lhs_sv = vm.getVar(inst.b);
+                const rhs_sv = vm.getVar(inst.a);
+                const fid: stdlib.FnId = @fromBackingInt(inst.c);
+                if (lhs_sv == .val and rhs_sv == .val and lhs_sv.val == .int_t and rhs_sv.val == .int_t) {
+                    const x = lhs_sv.val.int_t;
+                    const y = rhs_sv.val.int_t;
+                    const res = switch (fid) {
+                        .eq => x == y,
+                        .ne => x != y,
+                        .lt => x < y,
+                        .le => x <= y,
+                        .gt => x > y,
+                        .ge => x >= y,
+                        else => unreachable,
+                    };
+                    vm.pushVal(.{ .bool_t = res });
+                } else if (lhs_sv == .err) {
+                    vm.push(lhs_sv);
+                } else if (rhs_sv == .err) {
+                    vm.push(rhs_sv);
+                } else {
+                    vm.push(try vm.evalCmpSlow(fid, lhs_sv.val, rhs_sv.val));
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .cmp_const => {
+                const inst = insts[pc];
+                const fid: stdlib.FnId = @fromBackingInt(inst.c);
+                const rhs = consts[inst.a];
+                if (vm.err_mask == 0) {
+                    const lhs = stack[vm.sp - 1];
+                    if (lhs == .int_t and rhs == .int_t) {
+                        const x = lhs.int_t;
+                        const y = rhs.int_t;
+                        const res = switch (fid) {
+                            .eq => x == y,
+                            .ne => x != y,
+                            .lt => x < y,
+                            .le => x <= y,
+                            .gt => x > y,
+                            .ge => x >= y,
+                            else => unreachable,
+                        };
+                        stack[vm.sp - 1] = .{ .bool_t = res };
+                        pc += 1;
+                        continue :sw insts[pc].op;
+                    }
+                    if ((fid == .eq or fid == .ne) and lhs == .string_t and rhs == .string_t) {
+                        const eq = std.mem.eql(u8, lhs.string_t, rhs.string_t);
+                        stack[vm.sp - 1] = .{ .bool_t = if (fid == .eq) eq else !eq };
+                        pc += 1;
+                        continue :sw insts[pc].op;
+                    }
+                    vm.sp -= 1;
+                    vm.push(try vm.evalCmpSlow(fid, lhs, rhs));
+                } else {
+                    const lhs_sv = vm.pop();
+                    switch (lhs_sv) {
+                        .err => vm.push(lhs_sv),
+                        .val => |lhs| vm.push(try vm.evalCmpSlow(fid, lhs, rhs)),
+                    }
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .arith_local_const => {
+                const inst = insts[pc];
+                const lhs = locals[inst.b];
+                const rhs = consts[inst.a];
+                const fid: stdlib.FnId = @fromBackingInt(inst.c);
+                if (lhs == .int_t and rhs == .int_t) {
+                    vm.pushIntArith(fid, lhs.int_t, rhs.int_t);
+                } else {
+                    vm.pushVal(lhs);
+                    vm.pushVal(rhs);
+                    try vm.callStdlibSlow(fid, 2);
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .arith_const => {
+                const inst = insts[pc];
+                const rhs = consts[inst.a];
+                const fid: stdlib.FnId = @fromBackingInt(inst.c);
+                if (vm.err_mask == 0 and stack[vm.sp - 1] == .int_t and rhs == .int_t) {
+                    const x = stack[vm.sp - 1].int_t;
+                    vm.sp -= 1;
+                    vm.pushIntArith(fid, x, rhs.int_t);
+                } else {
+                    vm.pushVal(rhs);
+                    try vm.callStdlibSlow(fid, 2);
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .starts_with_const, .ends_with_const, .contains_const => |op| {
+                const needle = consts[insts[pc].a].string_t;
+                if (vm.err_mask == 0 and stack[vm.sp - 1] == .string_t) {
+                    const hay = stack[vm.sp - 1].string_t;
+                    const res = switch (op) {
+                        .starts_with_const => std.mem.startsWith(u8, hay, needle),
+                        .ends_with_const => std.mem.endsWith(u8, hay, needle),
+                        .contains_const => needle.len == 0 or (needle.len <= hay.len and strsearch.indexOf(hay, needle) != null),
+                        else => unreachable,
+                    };
+                    stack[vm.sp - 1] = .{ .bool_t = res };
+                } else {
+                    vm.pushVal(.{ .string_t = needle });
+                    const fid: stdlib.FnId = switch (op) {
+                        .starts_with_const => .starts_with,
+                        .ends_with_const => .ends_with,
+                        .contains_const => .contains,
+                        else => unreachable,
+                    };
+                    try vm.callStdlibSlow(fid, 2);
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .bit_const_op => {
+                const inst = insts[pc];
+                const rhs = consts[inst.a];
+                const fid: stdlib.FnId = @fromBackingInt(inst.c);
+                if (vm.err_mask == 0 and stack[vm.sp - 1] == .int_t and rhs == .int_t) {
+                    const x = stack[vm.sp - 1].int_t;
+                    const y = rhs.int_t;
+                    stack[vm.sp - 1] = .{ .int_t = switch (fid) {
+                        .math_bit_and => x & y,
+                        .math_bit_or => x | y,
+                        .math_bit_xor => x ^ y,
+                        else => unreachable,
+                    } };
+                } else {
+                    vm.pushVal(rhs);
+                    try vm.callStdlibSlow(fid, 2);
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .bit_op => {
+                const fid: stdlib.FnId = @fromBackingInt(insts[pc].c);
+                if (vm.err_mask == 0 and stack[vm.sp - 2] == .int_t and stack[vm.sp - 1] == .int_t) {
+                    const x = stack[vm.sp - 2].int_t;
+                    const y = stack[vm.sp - 1].int_t;
+                    vm.sp -= 1;
+                    stack[vm.sp - 1] = .{ .int_t = switch (fid) {
+                        .math_bit_and => x & y,
+                        .math_bit_or => x | y,
+                        .math_bit_xor => x ^ y,
+                        else => unreachable,
+                    } };
+                } else {
+                    try vm.callStdlibSlow(fid, 2);
+                }
                 pc += 1;
                 continue :sw insts[pc].op;
             },
@@ -1070,6 +1288,45 @@ const Vm = struct {
         return vm.pop();
     }
 
+    inline fn pushIntArith(vm: *Vm, fid: stdlib.FnId, x: i64, y: i64) void {
+        switch (fid) {
+            .add => {
+                const r = @addWithOverflow(x, y);
+                if (r[1] == 0) vm.pushVal(.{ .int_t = r[0] }) else vm.pushErr("return error for overflow: integer addition {d} + {d}", .{ x, y });
+            },
+            .sub => {
+                const r = @subWithOverflow(x, y);
+                if (r[1] == 0) vm.pushVal(.{ .int_t = r[0] }) else vm.pushErr("return error for overflow: integer subtraction {d} - {d}", .{ x, y });
+            },
+            .mul => {
+                const r = @mulWithOverflow(x, y);
+                if (r[1] == 0) vm.pushVal(.{ .int_t = r[0] }) else vm.pushErr("return error for overflow: integer multiplication {d} * {d}", .{ x, y });
+            },
+            .div => {
+                if (y == 0) {
+                    vm.pushErr("divide by zero (integer division by zero)", .{});
+                } else if (x == std.math.minInt(i64) and y == -1) {
+                    vm.pushErr("return error for overflow: integer division overflow", .{});
+                } else {
+                    vm.pushVal(.{ .int_t = @divTrunc(x, y) });
+                }
+            },
+            .rem => {
+                if (y == 2) {
+                    // Constant power-of-two modulus: compiles to branchless bitops instead of idiv.
+                    vm.pushVal(.{ .int_t = @rem(x, @as(i64, 2)) });
+                } else if (y == 0) {
+                    vm.pushErr("modulus by zero", .{});
+                } else if (x == std.math.minInt(i64) and y == -1) {
+                    vm.pushErr("return error for overflow: integer modulus overflow", .{});
+                } else {
+                    vm.pushVal(.{ .int_t = @rem(x, y) });
+                }
+            },
+            else => unreachable,
+        }
+    }
+
     inline fn evalCmpValues(vm: *Vm, fid: stdlib.FnId, lhs: Value, rhs: Value) RunError!StackVal {
         if (lhs == .int_t and rhs == .int_t) {
             const x = lhs.int_t;
@@ -1085,6 +1342,10 @@ const Vm = struct {
             };
             return .{ .val = .{ .bool_t = res } };
         }
+        return vm.evalCmpSlow(fid, lhs, rhs);
+    }
+
+    noinline fn evalCmpSlow(vm: *Vm, fid: stdlib.FnId, lhs: Value, rhs: Value) RunError!StackVal {
         if (fid == .eq) return .{ .val = .{ .bool_t = Value.eql(lhs, rhs) } };
         if (fid == .ne) return .{ .val = .{ .bool_t = !Value.eql(lhs, rhs) } };
         const result = stdlib.call(&vm.ctx, fid, &.{ lhs, rhs }) catch |e| switch (e) {
@@ -1900,6 +2161,40 @@ pub const Compiler = struct {
                         try c.emit(.{ .op = .index_const_str, .a = key_idx });
                         return;
                     }
+                    if (try c.tryFold(kids[1])) |idx_val| {
+                        if (idx_val == .int_t and idx_val.int_t >= 0 and idx_val.int_t <= std.math.maxInt(u32)) {
+                            try c.emitNode(kids[0]);
+                            try c.emit(.{ .op = .index_const_int, .a = @intCast(idx_val.int_t) });
+                            return;
+                        }
+                    }
+                }
+                if ((fid == .starts_with or fid == .ends_with or fid == .contains) and kids.len == 2) {
+                    if (c.constStringOf(kids[1])) |needle| {
+                        const cidx = try c.addConst(.{ .string_t = needle });
+                        try c.emitNode(kids[0]);
+                        const sop: Op = switch (fid) {
+                            .starts_with => .starts_with_const,
+                            .ends_with => .ends_with_const,
+                            .contains => .contains_const,
+                            else => unreachable,
+                        };
+                        try c.emit(.{ .op = sop, .a = cidx });
+                        return;
+                    }
+                }
+                if (c.options.ext.math and kids.len == 2 and (fid == .math_bit_and or fid == .math_bit_or or fid == .math_bit_xor)) {
+                    if (try c.tryFold(kids[1])) |rhs_val| {
+                        const cidx = try c.addConst(rhs_val);
+                        try c.emitNode(kids[0]);
+                        try c.emit(.{ .op = .bit_const_op, .a = cidx, .c = @backingInt(fid) });
+                        return;
+                    }
+                    try c.emitNode(kids[0]);
+                    try c.emitNode(kids[1]);
+                    c.popDepth(1);
+                    try c.emit(.{ .op = .bit_op, .c = @backingInt(fid) });
+                    return;
                 }
                 // Fuse `size(xs.filter(x, P))` and `size(xs.map(x, T).filter(y, P))`
                 // into zero-allocation counting comprehensions.
@@ -1952,6 +2247,40 @@ pub const Compiler = struct {
                             c.pushDepth();
                             return;
                         }
+                    }
+                    if (try c.varIdxOf(kids[0])) |lhs_var| {
+                        if (lhs_var <= std.math.maxInt(u16)) {
+                            if (try c.varIdxOf(kids[1])) |rhs_var| {
+                                try c.emit(.{ .op = .cmp_var_var, .a = rhs_var, .b = @intCast(lhs_var), .c = @backingInt(fid) });
+                                c.pushDepth();
+                                return;
+                            }
+                            if (try c.tryFold(kids[1])) |rhs_val| {
+                                const cidx = try c.addConst(rhs_val);
+                                try c.emit(.{ .op = .cmp_var_const, .a = cidx, .b = @intCast(lhs_var), .c = @backingInt(fid) });
+                                c.pushDepth();
+                                return;
+                            }
+                        }
+                    }
+                    if (try c.tryFold(kids[1])) |rhs_val| {
+                        const cidx = try c.addConst(rhs_val);
+                        try c.emitNode(kids[0]);
+                        try c.emit(.{ .op = .cmp_const, .a = cidx, .c = @backingInt(fid) });
+                        return;
+                    }
+                }
+                if (kids.len == 2 and (fid == .add or fid == .sub or fid == .mul or fid == .div or fid == .rem)) {
+                    if (try c.tryFold(kids[1])) |rhs_val| {
+                        const cidx = try c.addConst(rhs_val);
+                        if (c.localSlotOf(kids[0])) |lhs_slot| {
+                            try c.emit(.{ .op = .arith_local_const, .a = cidx, .b = @intCast(lhs_slot), .c = @backingInt(fid) });
+                            c.pushDepth();
+                            return;
+                        }
+                        try c.emitNode(kids[0]);
+                        try c.emit(.{ .op = .arith_const, .a = cidx, .c = @backingInt(fid) });
+                        return;
                     }
                 }
                 for (kids) |k| try c.emitNode(k);
@@ -2079,6 +2408,19 @@ pub const Compiler = struct {
             }
         }
         return null;
+    }
+
+    fn varIdxOf(c: *Compiler, node: ast.NodeIndex) Error!?u32 {
+        const n = c.tree.nodes[node];
+        if (n.kind != .ident) return null;
+        if (!n.flags.abs) {
+            var i = c.scope.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (std.mem.eql(u8, c.scope.items[i].name, n.payload.str)) return null;
+            }
+        }
+        return try c.addName(n.payload.str, n.flags.abs);
     }
 
     const Chain = struct { name: []const u8, abs: bool };
@@ -2653,8 +2995,8 @@ const tests = struct {
             .err => return error.TestUnexpectedResult,
         };
         const prog = try Compiler.compile(a, tree, .{});
-        // push_var, push_const, call, ret.
-        try testing.expectEqual(@as(usize, 4), prog.insts.len);
+        // push_var, arith_const, ret.
+        try testing.expectEqual(@as(usize, 3), prog.insts.len);
         const vars = [_]Binding{.{ .name = "x", .value = .{ .int_t = 1 } }};
 
         // Unlimited (default): fine.
@@ -2662,11 +3004,11 @@ const tests = struct {
         try testing.expect(ok == .value);
 
         // Budget exactly covering the program: fine.
-        const exact = try prog.run(a, &vars, "", .{ .max_steps = 4 });
+        const exact = try prog.run(a, &vars, "", .{ .max_steps = 3 });
         try testing.expect(exact == .value);
 
         // One short: distinct error.
-        try testing.expectError(error.BudgetExceeded, prog.run(a, &vars, "", .{ .max_steps = 3 }));
+        try testing.expectError(error.BudgetExceeded, prog.run(a, &vars, "", .{ .max_steps = 2 }));
 
         // Cancellation flag polled in the exec loop.
         var cancel = Cancel{};
