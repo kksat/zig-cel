@@ -1412,6 +1412,8 @@ pub const CompileOptions = struct {
 };
 
 pub const Compiler = struct {
+    const FoldTag = enum(u2) { unknown, non_const, constant };
+
     alloc: std.mem.Allocator,
     tree: ast.Ast,
     options: CompileOptions = .{},
@@ -1429,6 +1431,8 @@ pub const Compiler = struct {
     stack_depth: usize = 0,
     max_arity: usize = 0,
     fold_ctx: stdlib.Ctx,
+    fold_tags: []FoldTag,
+    fold_vals: []Value,
     in_fold: bool = false,
 
     /// Compile an AST into a heap-allocated Program (call `deinit` on the
@@ -1444,6 +1448,21 @@ pub const Compiler = struct {
         options: CompileOptions,
         in_fold: bool,
     ) Error!*Program {
+        var stack_tags: [64]FoldTag = undefined;
+        var stack_vals: [64]Value = undefined;
+        const heap_fold = tree.nodes.len > stack_tags.len;
+        const fold_tags: []FoldTag = if (heap_fold)
+            (alloc.alloc(FoldTag, tree.nodes.len) catch return error.OutOfMemory)
+        else
+            stack_tags[0..tree.nodes.len];
+        defer if (heap_fold) alloc.free(fold_tags);
+        const fold_vals: []Value = if (heap_fold)
+            (alloc.alloc(Value, tree.nodes.len) catch return error.OutOfMemory)
+        else
+            stack_vals[0..tree.nodes.len];
+        defer if (heap_fold) alloc.free(fold_vals);
+        @memset(fold_tags, .unknown);
+
         var comp = Compiler{
             .alloc = alloc,
             .tree = tree,
@@ -1458,9 +1477,12 @@ pub const Compiler = struct {
             .regexes = .empty,
             .scope = .empty,
             .fold_ctx = stdlib.Ctx.init(alloc),
+            .fold_tags = fold_tags,
+            .fold_vals = fold_vals,
             .in_fold = in_fold,
         };
         comp.fold_ctx.ext = options.ext;
+        comp.insts.ensureTotalCapacity(alloc, @max(16, tree.nodes.len * 2)) catch return error.OutOfMemory;
         try comp.emitNode(root);
         try comp.emit(.{ .op = .ret });
         return comp.finish();
@@ -1535,8 +1557,24 @@ pub const Compiler = struct {
         c.stack_depth -= n;
     }
 
-    /// Fold a node to a compile-time constant when possible.
+    /// Fold a node to a compile-time constant when possible (memoized O(N)).
     fn tryFold(c: *Compiler, node: ast.NodeIndex) Error!?Value {
+        switch (c.fold_tags[node]) {
+            .non_const => return null,
+            .constant => return c.fold_vals[node],
+            .unknown => {},
+        }
+        const res = try c.tryFoldUncached(node);
+        if (res) |v| {
+            c.fold_tags[node] = .constant;
+            c.fold_vals[node] = v;
+        } else {
+            c.fold_tags[node] = .non_const;
+        }
+        return res;
+    }
+
+    fn tryFoldUncached(c: *Compiler, node: ast.NodeIndex) Error!?Value {
         const n = c.tree.nodes[node];
         switch (n.kind) {
             .int, .uint, .double, .string, .bytes, .bool_, .null_ => {
@@ -1544,23 +1582,29 @@ pub const Compiler = struct {
             },
             .list => {
                 const kids = c.tree.children(node);
-                const items = c.alloc.alloc(Value, kids.len) catch return error.OutOfMemory;
-                for (kids, 0..) |k, i| {
-                    items[i] = (try c.tryFold(k)) orelse return null;
+                // Verify all children fold before allocating in `c.alloc` so
+                // non-constant lists never leak throwaway slices into the arena.
+                for (kids) |k| {
+                    if ((try c.tryFold(k)) == null) return null;
                 }
+                const items = c.alloc.alloc(Value, kids.len) catch return error.OutOfMemory;
+                for (kids, 0..) |k, i| items[i] = c.fold_vals[k];
                 return .{ .list_t = items };
             },
             .map => {
                 const kids = c.tree.children(node);
                 const count = kids.len / 2;
-                const entries = c.alloc.alloc(Map.Entry, count) catch return error.OutOfMemory;
                 for (0..count) |i| {
                     const k = (try c.tryFold(kids[2 * i])) orelse return null;
                     switch (k) {
                         .int_t, .uint_t, .bool_t, .string_t => {},
                         else => return null,
                     }
-                    entries[i] = .{ .key = k, .value = (try c.tryFold(kids[2 * i + 1])) orelse return null };
+                    if ((try c.tryFold(kids[2 * i + 1])) == null) return null;
+                }
+                const entries = c.alloc.alloc(Map.Entry, count) catch return error.OutOfMemory;
+                for (0..count) |i| {
+                    entries[i] = .{ .key = c.fold_vals[kids[2 * i]], .value = c.fold_vals[kids[2 * i + 1]] };
                 }
                 const m = Map.init(c.alloc, entries) catch return null;
                 return .{ .map_t = m };

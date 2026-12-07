@@ -75,6 +75,7 @@ pub fn parseSrc(alloc: std.mem.Allocator, src: []const u8, options: Options) std
     var lex = lexer.Lexer.init(alloc, src);
     var toks: std.ArrayList(token.Token) = .empty;
     defer toks.deinit(alloc);
+    try toks.ensureTotalCapacity(alloc, @max(16, src.len / 2 + 2));
     while (true) {
         const t = lex.next() catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -85,6 +86,8 @@ pub fn parseSrc(alloc: std.mem.Allocator, src: []const u8, options: Options) std
         if (done) break;
     }
     var p = Parser.init(alloc, try toks.toOwnedSlice(alloc), options);
+    try p.nodes.ensureTotalCapacity(alloc, @max(8, p.toks.len / 2 + 2));
+    try p.child_table.ensureTotalCapacity(alloc, @max(8, p.toks.len / 2 + 2));
     const root = p.parseRoot() catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .err = .{ .msg = try alloc.dupe(u8, p.err_msg), .pos = p.err_pos } },

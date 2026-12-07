@@ -135,6 +135,53 @@ fn minMaxPair(c: *Ctx, a: Value, b: Value, is_min: bool) Error!Value {
     return if (ord == .lt) b else a;
 }
 
+fn minMaxSlice(c: *Ctx, l: []const Value, is_min: bool, from_list: bool) Error!Value {
+    const id: FnId = if (is_min) .math_min else .math_max;
+    // Homogeneous int_t / double_t fast loops, falling back to
+    // heterogeneous `minMaxPair` on the first mixed element.
+    if (l[0] == .int_t) {
+        var best: i64 = l[0].int_t;
+        for (l[1..], 1..) |item, idx| {
+            if (item != .int_t) {
+                var acc: Value = .{ .int_t = best };
+                for (l[idx..]) |rem| acc = try minMaxPair(c, acc, rem, is_min);
+                return acc;
+            }
+            if (is_min) {
+                if (item.int_t < best) best = item.int_t;
+            } else {
+                if (item.int_t > best) best = item.int_t;
+            }
+        }
+        return .{ .int_t = best };
+    }
+    if (l[0] == .double_t and !std.math.isNan(l[0].double_t)) {
+        var best: f64 = l[0].double_t;
+        for (l[1..], 1..) |item, idx| {
+            if (item != .double_t or std.math.isNan(item.double_t)) {
+                var acc: Value = .{ .double_t = best };
+                for (l[idx..]) |rem| acc = try minMaxPair(c, acc, rem, is_min);
+                return acc;
+            }
+            if (is_min) {
+                if (item.double_t < best) best = item.double_t;
+            } else {
+                if (item.double_t > best) best = item.double_t;
+            }
+        }
+        return .{ .double_t = best };
+    }
+    var acc = l[0];
+    for (l[1..]) |item| {
+        acc = try minMaxPair(c, acc, item, is_min);
+    }
+    if (!acc.isNumeric()) {
+        if (from_list) return c.fail("no such overload: {s}", .{stdlib.fnName(id)});
+        return c.noOverload(id, l);
+    }
+    return acc;
+}
+
 fn minMax(c: *Ctx, args: []const Value, is_min: bool) Error!Value {
     const id: FnId = if (is_min) .math_min else .math_max;
     switch (args.len) {
@@ -146,59 +193,11 @@ fn minMax(c: *Ctx, args: []const Value, is_min: bool) Error!Value {
                 if (l.len == 0) {
                     return c.fail("{s}(list) argument must not be empty", .{stdlib.fnName(id)});
                 }
-                // Homogeneous int_t / double_t fast loops, falling back to
-                // heterogeneous `minMaxPair` on the first mixed element.
-                if (l[0] == .int_t) {
-                    var best: i64 = l[0].int_t;
-                    for (l[1..], 1..) |item, idx| {
-                        if (item != .int_t) {
-                            var acc: Value = .{ .int_t = best };
-                            for (l[idx..]) |rem| acc = try minMaxPair(c, acc, rem, is_min);
-                            return acc;
-                        }
-                        if (is_min) {
-                            if (item.int_t < best) best = item.int_t;
-                        } else {
-                            if (item.int_t > best) best = item.int_t;
-                        }
-                    }
-                    return .{ .int_t = best };
-                }
-                if (l[0] == .double_t and !std.math.isNan(l[0].double_t)) {
-                    var best: f64 = l[0].double_t;
-                    for (l[1..], 1..) |item, idx| {
-                        if (item != .double_t or std.math.isNan(item.double_t)) {
-                            var acc: Value = .{ .double_t = best };
-                            for (l[idx..]) |rem| acc = try minMaxPair(c, acc, rem, is_min);
-                            return acc;
-                        }
-                        if (is_min) {
-                            if (item.double_t < best) best = item.double_t;
-                        } else {
-                            if (item.double_t > best) best = item.double_t;
-                        }
-                    }
-                    return .{ .double_t = best };
-                }
-                var acc = l[0];
-                for (l[1..]) |item| {
-                    acc = try minMaxPair(c, acc, item, is_min);
-                }
-                if (!acc.isNumeric()) {
-                    return c.fail("no such overload: {s}", .{stdlib.fnName(id)});
-                }
-                return acc;
+                return minMaxSlice(c, l, is_min, true);
             }
             return args[0];
         },
-        2 => return minMaxPair(c, args[0], args[1], is_min),
-        else => {
-            var acc = args[0];
-            for (args[1..]) |item| {
-                acc = try minMaxPair(c, acc, item, is_min);
-            }
-            return acc;
-        },
+        else => return minMaxSlice(c, args, is_min, false),
     }
 }
 
@@ -404,6 +403,13 @@ fn codePointLen(s: []const u8, off: usize) usize {
 fn byteOffsetOf(s: []const u8, idx: usize) ?usize {
     var i: usize = 0;
     var off: usize = 0;
+    const V = @Vector(16, u8);
+    while (idx - i >= 16 and off + 16 <= s.len) {
+        const chunk: V = s[off..][0..16].*;
+        if (@reduce(.Or, chunk) >= 0x80) break;
+        off += 16;
+        i += 16;
+    }
     while (i < idx) : (i += 1) {
         if (off >= s.len) return null;
         off += codePointLen(s, off);
@@ -501,9 +507,24 @@ fn asciiCase(c: *Ctx, args: []const Value, upper: bool) Error!Value {
     const id: FnId = if (upper) .ext_upper_ascii else .ext_lower_ascii;
     if (args.len != 1) return c.noOverload(id, args);
     const s = argString(args, 0) orelse return c.noOverload(id, args);
-    const out = c.alloc.dupe(u8, s) catch return error.OutOfMemory;
-    for (out) |*ch| {
-        if (ch.* < 0x80) ch.* = if (upper) std.ascii.toUpper(ch.*) else std.ascii.toLower(ch.*);
+    const out = c.alloc.alloc(u8, s.len) catch return error.OutOfMemory;
+    var i: usize = 0;
+    const V = @Vector(16, u8);
+    const lo: V = @splat(if (upper) 'a' else 'A');
+    const hi: V = @splat(if (upper) 'z' else 'Z');
+    const bit: V = @splat(0x20);
+    const zero: V = @splat(0);
+    while (i + 16 <= s.len) : (i += 16) {
+        const chunk: V = s[i..][0..16].*;
+        const in_range = (chunk >= lo) & (chunk <= hi);
+        const mask = @select(u8, in_range, bit, zero);
+        out[i..][0..16].* = chunk ^ mask;
+    }
+    const lo_s: u8 = if (upper) 'a' else 'A';
+    const hi_s: u8 = if (upper) 'z' else 'Z';
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        out[i] = if (ch >= lo_s and ch <= hi_s) ch ^ 0x20 else ch;
     }
     return .{ .string_t = out };
 }
@@ -529,46 +550,71 @@ fn split(c: *Ctx, args: []const Value) Error!Value {
         n = argInt(args, 2) orelse return c.noOverload(.ext_split, args);
     }
 
-    var parts: std.ArrayList(Value) = .empty;
-    errdefer parts.deinit(c.alloc);
-
     if (n == 0) {
+        return .{ .list_t = &.{} };
+    }
+
+    if (sep.len > 0) {
+        // Fast stack-buffered path for <= 16 parts: single exact-sized allocation.
+        var stack_buf: [16]Value = undefined;
+        var rest = s;
+        var count: usize = 0;
+        var overflow = false;
+        while (true) {
+            if (n > 0 and @as(i64, @intCast(count)) + 1 == n) break;
+            const idx = std.mem.indexOf(u8, rest, sep) orelse break;
+            if (count < stack_buf.len) {
+                stack_buf[count] = .{ .string_t = rest[0..idx] };
+                rest = rest[idx + sep.len ..];
+                count += 1;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+        if (!overflow) {
+            const out = c.alloc.alloc(Value, count + 1) catch return error.OutOfMemory;
+            @memcpy(out[0..count], stack_buf[0..count]);
+            out[count] = .{ .string_t = rest };
+            return .{ .list_t = out };
+        }
+        var parts: std.ArrayList(Value) = .empty;
+        errdefer parts.deinit(c.alloc);
+        parts.ensureTotalCapacity(c.alloc, 32) catch return error.OutOfMemory;
+        parts.appendSliceAssumeCapacity(stack_buf[0..count]);
+        var count_i: i64 = @intCast(count);
+        while (true) {
+            if (n > 0 and count_i + 1 == n) break;
+            const idx = std.mem.indexOf(u8, rest, sep) orelse break;
+            parts.append(c.alloc, .{ .string_t = rest[0..idx] }) catch return error.OutOfMemory;
+            rest = rest[idx + sep.len ..];
+            count_i += 1;
+        }
+        parts.append(c.alloc, .{ .string_t = rest }) catch return error.OutOfMemory;
         return .{ .list_t = parts.toOwnedSlice(c.alloc) catch return error.OutOfMemory };
     }
 
-    var rest = s;
-    var count: i64 = 0;
-    while (true) {
-        if (n > 0 and count + 1 == n) break; // last part takes the remainder
-        if (sep.len == 0) {
-            // Go strings.Split with empty separator: one part per code point.
-            break;
-        }
-        const idx = std.mem.indexOf(u8, rest, sep) orelse break;
-        parts.append(c.alloc, .{ .string_t = rest[0..idx] }) catch return error.OutOfMemory;
-        rest = rest[idx + sep.len ..];
-        count += 1;
-    }
-    if (sep.len == 0 and !(n > 0)) {
+    var parts: std.ArrayList(Value) = .empty;
+    errdefer parts.deinit(c.alloc);
+    if (!(n > 0)) {
         // Split into code points.
-        var cp = CodePoints{ .s = rest };
+        var cp = CodePoints{ .s = s };
         var off: usize = 0;
         while (cp.next()) |_| {
-            parts.append(c.alloc, .{ .string_t = rest[off..cp.i] }) catch return error.OutOfMemory;
+            parts.append(c.alloc, .{ .string_t = s[off..cp.i] }) catch return error.OutOfMemory;
             off = cp.i;
         }
-    } else if (sep.len == 0 and n > 0) {
-        var cp = CodePoints{ .s = rest };
-        var off: usize = 0;
-        while (cp.next()) |_| {
-            if (count + 1 == n) break;
-            parts.append(c.alloc, .{ .string_t = rest[off..cp.i] }) catch return error.OutOfMemory;
-            off = cp.i;
-            count += 1;
-        }
-        parts.append(c.alloc, .{ .string_t = rest[off..] }) catch return error.OutOfMemory;
     } else {
-        parts.append(c.alloc, .{ .string_t = rest }) catch return error.OutOfMemory;
+        var cp = CodePoints{ .s = s };
+        var off: usize = 0;
+        var count_i: i64 = 0;
+        while (cp.next()) |_| {
+            if (count_i + 1 == n) break;
+            parts.append(c.alloc, .{ .string_t = s[off..cp.i] }) catch return error.OutOfMemory;
+            off = cp.i;
+            count_i += 1;
+        }
+        parts.append(c.alloc, .{ .string_t = s[off..] }) catch return error.OutOfMemory;
     }
     return .{ .list_t = parts.toOwnedSlice(c.alloc) catch return error.OutOfMemory };
 }
@@ -577,26 +623,25 @@ fn substring(c: *Ctx, args: []const Value) Error!Value {
     if (args.len < 2 or args.len > 3) return c.noOverload(.ext_substring, args);
     const s = argString(args, 0) orelse return c.noOverload(.ext_substring, args);
     const start = argInt(args, 1) orelse return c.noOverload(.ext_substring, args);
-    const n = countCodePoints(s);
     if (args.len == 3) {
         const end = argInt(args, 2) orelse return c.noOverload(.ext_substring, args);
         if (start > end) {
             return c.fail("invalid substring range. start: {d}, end: {d}", .{ start, end });
         }
-        if (start < 0 or start > n) {
+        if (start < 0 or start > std.math.maxInt(usize)) {
             return c.fail("index out of range: {d}", .{start});
         }
-        if (end < 0 or end > n) {
+        if (end < 0 or end > std.math.maxInt(usize)) {
             return c.fail("index out of range: {d}", .{end});
         }
-        const a = byteOffsetOf(s, @intCast(start)).?;
-        const b = byteOffsetOf(s, @intCast(end)).?;
-        return .{ .string_t = s[a..b] };
+        const a = byteOffsetOf(s, @intCast(start)) orelse return c.fail("index out of range: {d}", .{start});
+        const rel_b = byteOffsetOf(s[a..], @intCast(end - start)) orelse return c.fail("index out of range: {d}", .{end});
+        return .{ .string_t = s[a .. a + rel_b] };
     }
-    if (start < 0 or start > n) {
+    if (start < 0 or start > std.math.maxInt(usize)) {
         return c.fail("index out of range: {d}", .{start});
     }
-    const a = byteOffsetOf(s, @intCast(start)).?;
+    const a = byteOffsetOf(s, @intCast(start)) orelse return c.fail("index out of range: {d}", .{start});
     return .{ .string_t = s[a..] };
 }
 
@@ -652,14 +697,34 @@ fn join(c: *Ctx, args: []const Value) Error!Value {
     }
     const out = c.alloc.alloc(u8, total_len) catch return error.OutOfMemory;
     var pos: usize = 0;
-    for (list, 0..) |item, i| {
-        if (i > 0 and sep.len > 0) {
-            @memcpy(out[pos .. pos + sep.len], sep);
-            pos += sep.len;
+    if (sep.len == 0) {
+        for (list) |item| {
+            const s = item.string_t;
+            @memcpy(out[pos .. pos + s.len], s);
+            pos += s.len;
         }
-        const s = item.string_t;
-        @memcpy(out[pos .. pos + s.len], s);
-        pos += s.len;
+    } else if (sep.len == 1) {
+        const sep_b = sep[0];
+        const first = list[0].string_t;
+        @memcpy(out[0..first.len], first);
+        pos = first.len;
+        for (list[1..]) |item| {
+            out[pos] = sep_b;
+            pos += 1;
+            const s = item.string_t;
+            @memcpy(out[pos .. pos + s.len], s);
+            pos += s.len;
+        }
+    } else {
+        for (list, 0..) |item, i| {
+            if (i > 0) {
+                @memcpy(out[pos .. pos + sep.len], sep);
+                pos += sep.len;
+            }
+            const s = item.string_t;
+            @memcpy(out[pos .. pos + s.len], s);
+            pos += s.len;
+        }
     }
     return .{ .string_t = out };
 }
@@ -696,29 +761,26 @@ fn quote(c: *Ctx, args: []const Value) Error!Value {
 fn reverse(c: *Ctx, args: []const Value) Error!Value {
     if (args.len != 1 or args[0] != .string_t) return c.noOverload(.ext_reverse, args);
     const s = args[0].string_t;
-    // Reverse code points: collect each code point's start offset, then
-    // emit the slices back-to-front.
-    var starts: std.ArrayList(usize) = .empty;
-    defer starts.deinit(c.alloc);
-    {
-        var i: usize = 0;
-        while (i < s.len) {
-            starts.append(c.alloc, i) catch return error.OutOfMemory;
-            const l = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-            i += l;
+    if (s.len == 0) return .{ .string_t = "" };
+    const out = c.alloc.alloc(u8, s.len) catch return error.OutOfMemory;
+    var pos: usize = 0;
+    var end: usize = s.len;
+    while (end > 0) {
+        const last = s[end - 1];
+        if (last < 0x80) {
+            out[pos] = last;
+            pos += 1;
+            end -= 1;
+        } else {
+            var start = end - 1;
+            while (start > 0 and (s[start] & 0xC0) == 0x80) start -= 1;
+            const len = end - start;
+            @memcpy(out[pos .. pos + len], s[start..end]);
+            pos += len;
+            end = start;
         }
     }
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(c.alloc);
-    var prev: usize = s.len;
-    var i: usize = starts.items.len;
-    while (i > 0) {
-        i -= 1;
-        const start = starts.items[i];
-        out.appendSlice(c.alloc, s[start..prev]) catch return error.OutOfMemory;
-        prev = start;
-    }
-    return .{ .string_t = out.toOwnedSlice(c.alloc) catch return error.OutOfMemory };
+    return .{ .string_t = out };
 }
 
 // ---- string.format (v2 semantics) ----
