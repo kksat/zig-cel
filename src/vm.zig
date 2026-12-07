@@ -175,6 +175,12 @@ pub const Op = enum(u8) {
     macro_map_filter,
     /// Fused `size(xs.filter(x, P))` / `size(xs.map(x, T).filter(y, P))`: counts matches, zero alloc.
     macro_count,
+    /// In-stream comprehension loop entry: a = macro index, c = MacroLoopKind.
+    /// Pops range, pushes LoopFrame, falls through to body (or jumps to pred_end if empty/err).
+    macro_enter,
+    /// In-stream comprehension loop latch: a = body start pc, c = MacroLoopKind.
+    /// Consumes body result and either jumps back to `a` or finishes and pushes result.
+    macro_step,
     /// a: local slot, b: error target (`.ret`). Pops value; on error re-pushes
     /// and jumps to `b`, else stores into `locals[a]`.
     set_local,
@@ -219,6 +225,17 @@ pub const StackVal = union(enum) {
     err: ErrInfo,
 };
 
+const MacroLoopKind = enum(u8) {
+    all,
+    exists,
+    exists_one,
+    filter,
+    map,
+    map3,
+    map_filter,
+    count,
+};
+
 const MacroInfo = struct {
     var_slot: u32,
     var_slot2: u32 = 0,
@@ -226,6 +243,22 @@ const MacroInfo = struct {
     pred_end: u32,
     transform_start: u32 = 0,
     transform_end: u32 = 0,
+};
+
+const LoopFrame = struct {
+    is_map: bool,
+    list_ptr: [*]const Value,
+    map_ptr: [*]const Map.Entry,
+    len: usize,
+    idx: usize,
+    var_slot: u32,
+    var_slot2: u32,
+    body_len: u32,
+    out_ptr: [*]Value,
+    out_len: usize,
+    count_acc: i64,
+    has_err: bool,
+    saw_err: ErrInfo,
 };
 
 pub const Program = struct {
@@ -268,6 +301,8 @@ pub const Program = struct {
     run_candidates: [][]const []const u8,
     /// Bindings of the current run.
     run_vars: []const Binding,
+    /// Active in-stream comprehension loop frames (reused across runs).
+    loop_frames: [16]LoopFrame = undefined,
 
     /// Evaluate the program. `alloc` backs values constructed during the
     /// run (lists, maps, strings) and error messages.
@@ -355,6 +390,7 @@ const Vm = struct {
     steps: u64 = 0,
     max_steps: ?u64 = null,
     cancel: ?*Cancel = null,
+    loop_sp: usize = 0,
 
     const overflow_bit: u64 = @as(u64, 1) << 63;
 
@@ -523,10 +559,15 @@ const Vm = struct {
 
     /// Execute instructions in [start, stop), returning the resulting
     /// StackVal directly (no error-union unwinding for CEL error values).
-    /// Uses a labeled switch for direct-threaded dispatch; every program
-    /// and sub-program ends with `.ret`.
+    /// Specializes on `limited` at comptime so unlimited runs pay zero
+    /// budget/cancellation check overhead in loops.
     fn execStackVal(vm: *Vm, start: u32, stop: u32) RunError!StackVal {
-        if (vm.limited) {
+        if (vm.limited) return vm.execLoop(true, start, stop);
+        return vm.execLoop(false, start, stop);
+    }
+
+    fn execLoop(vm: *Vm, comptime limited: bool, start: u32, stop: u32) RunError!StackVal {
+        if (limited) {
             if (vm.max_steps) |max| {
                 vm.steps += stop - start;
                 if (vm.steps > max) return error.BudgetExceeded;
@@ -1109,6 +1150,254 @@ const Vm = struct {
                 pc += 1;
                 continue :sw insts[pc].op;
             },
+            .macro_enter => {
+                const inst = insts[pc];
+                const info = vm.prog.macros[inst.a];
+                const kind: MacroLoopKind = @fromBackingInt(inst.c);
+                const range_sv = vm.pop();
+                switch (range_sv) {
+                    .err => {
+                        vm.push(range_sv);
+                        pc = info.pred_end;
+                    },
+                    .val => |v| {
+                        var is_map = false;
+                        var list_ptr: [*]const Value = undefined;
+                        var map_ptr: [*]const Map.Entry = undefined;
+                        var len: usize = 0;
+                        switch (v) {
+                            .list_t => |l| {
+                                list_ptr = l.ptr;
+                                len = l.len;
+                            },
+                            .map_t => |m| {
+                                is_map = true;
+                                map_ptr = m.entries.ptr;
+                                len = m.entries.len;
+                            },
+                            else => {
+                                vm.pushErr("no_matching_overload: cannot range over {s}", .{v.typeOf().name()});
+                                pc = info.pred_end;
+                                continue :sw insts[pc].op;
+                            },
+                        }
+                        if (len == 0) {
+                            switch (kind) {
+                                .all => vm.pushVal(.{ .bool_t = true }),
+                                .exists, .exists_one => vm.pushVal(.{ .bool_t = false }),
+                                .filter, .map, .map3, .map_filter => vm.pushVal(.{ .list_t = &.{} }),
+                                .count => vm.pushVal(.{ .int_t = 0 }),
+                            }
+                            pc = info.pred_end;
+                            continue :sw insts[pc].op;
+                        }
+                        var out_ptr: [*]Value = undefined;
+                        switch (kind) {
+                            .filter, .map, .map3, .map_filter => {
+                                const out = vm.ctx.alloc.alloc(Value, len) catch return error.OutOfMemory;
+                                out_ptr = out.ptr;
+                            },
+                            else => {},
+                        }
+                        const body_len: u32 = info.pred_end - info.pred_start;
+                        if (limited) {
+                            if (vm.max_steps) |max| {
+                                vm.steps += body_len;
+                                if (vm.steps > max) return error.BudgetExceeded;
+                            }
+                            if (vm.cancel) |c| {
+                                if (c.isCanceled()) return error.Canceled;
+                            }
+                        }
+                        vm.prog.loop_frames[vm.loop_sp] = .{
+                            .is_map = is_map,
+                            .list_ptr = list_ptr,
+                            .map_ptr = map_ptr,
+                            .len = len,
+                            .idx = 0,
+                            .var_slot = info.var_slot,
+                            .var_slot2 = info.var_slot2,
+                            .body_len = body_len,
+                            .out_ptr = out_ptr,
+                            .out_len = 0,
+                            .count_acc = 0,
+                            .has_err = false,
+                            .saw_err = .{ .msg = "", .unbound = false },
+                        };
+                        vm.loop_sp += 1;
+                        locals[info.var_slot] = if (is_map) map_ptr[0].key else list_ptr[0];
+                        pc += 1;
+                    },
+                }
+                continue :sw insts[pc].op;
+            },
+            .macro_step => {
+                const inst = insts[pc];
+                const kind: MacroLoopKind = @fromBackingInt(inst.c);
+                const frame = &vm.prog.loop_frames[vm.loop_sp - 1];
+                var done = false;
+                switch (kind) {
+                    .map3 => {
+                        if (vm.filter_skip) {
+                            vm.filter_skip = false;
+                            vm.sp -= 1; // discard dummy null pushed by filter_check
+                        } else if (vm.err_mask == 0) {
+                            vm.sp -= 1;
+                            frame.out_ptr[frame.out_len] = stack[vm.sp];
+                            frame.out_len += 1;
+                        } else {
+                            const sv = vm.pop();
+                            switch (sv) {
+                                .val => |val| {
+                                    frame.out_ptr[frame.out_len] = val;
+                                    frame.out_len += 1;
+                                },
+                                .err => {
+                                    vm.loop_sp -= 1;
+                                    vm.push(sv);
+                                    done = true;
+                                },
+                            }
+                        }
+                    },
+                    .map => {
+                        if (vm.err_mask == 0) {
+                            vm.sp -= 1;
+                            frame.out_ptr[frame.out_len] = stack[vm.sp];
+                            frame.out_len += 1;
+                        } else {
+                            const sv = vm.pop();
+                            switch (sv) {
+                                .val => |val| {
+                                    frame.out_ptr[frame.out_len] = val;
+                                    frame.out_len += 1;
+                                },
+                                .err => {
+                                    vm.loop_sp -= 1;
+                                    vm.push(sv);
+                                    done = true;
+                                },
+                            }
+                        }
+                    },
+                    .filter, .map_filter, .count, .exists_one => {
+                        if (vm.err_mask == 0 and stack[vm.sp - 1] == .bool_t) {
+                            vm.sp -= 1;
+                            if (stack[vm.sp].bool_t) {
+                                switch (kind) {
+                                    .filter => {
+                                        frame.out_ptr[frame.out_len] = locals[frame.var_slot];
+                                        frame.out_len += 1;
+                                    },
+                                    .map_filter => {
+                                        frame.out_ptr[frame.out_len] = locals[frame.var_slot2];
+                                        frame.out_len += 1;
+                                    },
+                                    .count, .exists_one => frame.count_acc += 1,
+                                    else => unreachable,
+                                }
+                            }
+                        } else {
+                            const sv = vm.pop();
+                            switch (sv) {
+                                .err => {
+                                    vm.loop_sp -= 1;
+                                    vm.push(sv);
+                                    done = true;
+                                },
+                                .val => |v| {
+                                    if (v == .bool_t) {
+                                        if (v.bool_t) {
+                                            switch (kind) {
+                                                .filter => {
+                                                    frame.out_ptr[frame.out_len] = locals[frame.var_slot];
+                                                    frame.out_len += 1;
+                                                },
+                                                .map_filter => {
+                                                    frame.out_ptr[frame.out_len] = locals[frame.var_slot2];
+                                                    frame.out_len += 1;
+                                                },
+                                                .count, .exists_one => frame.count_acc += 1,
+                                                else => unreachable,
+                                            }
+                                        }
+                                    } else {
+                                        const err_fn: stdlib.FnId = if (kind == .exists_one) .macro_exists_one else .macro_filter;
+                                        _ = vm.ctx.noOverload(err_fn, &.{v}) catch {};
+                                        vm.loop_sp -= 1;
+                                        vm.pushCtxError();
+                                        done = true;
+                                    }
+                                },
+                            }
+                        }
+                    },
+                    .all, .exists => {
+                        const is_all = kind == .all;
+                        if (vm.err_mask == 0 and stack[vm.sp - 1] == .bool_t) {
+                            vm.sp -= 1;
+                            if (stack[vm.sp].bool_t == !is_all) {
+                                vm.loop_sp -= 1;
+                                vm.pushVal(.{ .bool_t = !is_all });
+                                done = true;
+                            }
+                        } else {
+                            const sv = vm.pop();
+                            switch (sv) {
+                                .err => |e| {
+                                    frame.saw_err = e;
+                                    frame.has_err = true;
+                                },
+                                .val => |v| {
+                                    if (v == .bool_t) {
+                                        if (v.bool_t == !is_all) {
+                                            vm.loop_sp -= 1;
+                                            vm.pushVal(.{ .bool_t = !is_all });
+                                            done = true;
+                                        }
+                                    } else {
+                                        _ = vm.ctx.noOverload(if (is_all) .macro_all else .macro_exists, &.{v}) catch {};
+                                        vm.loop_sp -= 1;
+                                        vm.pushCtxError();
+                                        done = true;
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+                if (done) {
+                    pc += 1;
+                    continue :sw insts[pc].op;
+                }
+                const next_idx = frame.idx + 1;
+                if (next_idx < frame.len) {
+                    if (limited) {
+                        if (vm.max_steps) |max| {
+                            vm.steps += frame.body_len;
+                            if (vm.steps > max) return error.BudgetExceeded;
+                        }
+                        if (vm.cancel) |c| {
+                            if (c.isCanceled()) return error.Canceled;
+                        }
+                    }
+                    frame.idx = next_idx;
+                    locals[frame.var_slot] = if (frame.is_map) frame.map_ptr[next_idx].key else frame.list_ptr[next_idx];
+                    pc = inst.a;
+                    continue :sw insts[pc].op;
+                }
+                // Loop completed normally.
+                vm.loop_sp -= 1;
+                switch (kind) {
+                    .all => if (frame.has_err) vm.pushErrInfo(frame.saw_err) else vm.pushVal(.{ .bool_t = true }),
+                    .exists => if (frame.has_err) vm.pushErrInfo(frame.saw_err) else vm.pushVal(.{ .bool_t = false }),
+                    .exists_one => vm.pushVal(.{ .bool_t = frame.count_acc == 1 }),
+                    .filter, .map, .map3, .map_filter => vm.pushVal(.{ .list_t = frame.out_ptr[0..frame.out_len] }),
+                    .count => vm.pushVal(.{ .int_t = frame.count_acc }),
+                }
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
             .set_local => {
                 const inst = insts[pc];
                 if (vm.err_mask == 0) {
@@ -1575,11 +1864,68 @@ const Vm = struct {
     }
 
     fn doMacroSlice(vm: *Vm, op: Op, info: MacroInfo, comptime Elem: type, slice: []const Elem) RunError!void {
+        // Hoisted native fast loop for single-instruction `cmp_local_const` /
+        // `cmp_local_local` predicates over `all` / `exists` / `exists_one` / `count` / `filter`.
+        if (!vm.limited and info.pred_end - info.pred_start == 2) {
+            const first = vm.prog.insts[info.pred_start];
+            if ((first.op == .cmp_local_const or (first.op == .cmp_local_local and first.a != info.var_slot)) and first.b == info.var_slot) {
+                const rhs = if (first.op == .cmp_local_const) vm.prog.consts[first.a] else vm.prog.locals[first.a];
+                const fid: stdlib.FnId = @fromBackingInt(first.c);
+                if (rhs == .int_t and (op == .macro_all or op == .macro_exists)) {
+                    const is_all = op == .macro_all;
+                    const y = rhs.int_t;
+                    for (slice, 0..) |elem, idx| {
+                        const v = if (Elem == Value) elem else elem.key;
+                        if (v != .int_t) {
+                            return vm.doMacroSliceFrom(op, info, Elem, slice, idx);
+                        }
+                        const x = v.int_t;
+                        const p = switch (fid) {
+                            .eq => x == y,
+                            .ne => x != y,
+                            .lt => x < y,
+                            .le => x <= y,
+                            .gt => x > y,
+                            .ge => x >= y,
+                            else => unreachable,
+                        };
+                        if (p == !is_all) {
+                            vm.pushVal(.{ .bool_t = !is_all });
+                            return;
+                        }
+                    }
+                    vm.pushVal(.{ .bool_t = is_all });
+                    return;
+                }
+                if (rhs == .string_t and (fid == .eq or fid == .ne) and (op == .macro_all or op == .macro_exists)) {
+                    const is_all = op == .macro_all;
+                    const y = rhs.string_t;
+                    for (slice, 0..) |elem, idx| {
+                        const v = if (Elem == Value) elem else elem.key;
+                        if (v != .string_t) {
+                            return vm.doMacroSliceFrom(op, info, Elem, slice, idx);
+                        }
+                        const eq = std.mem.eql(u8, v.string_t, y);
+                        const p = if (fid == .eq) eq else !eq;
+                        if (p == !is_all) {
+                            vm.pushVal(.{ .bool_t = !is_all });
+                            return;
+                        }
+                    }
+                    vm.pushVal(.{ .bool_t = is_all });
+                    return;
+                }
+            }
+        }
+        return vm.doMacroSliceFrom(op, info, Elem, slice, 0);
+    }
+
+    fn doMacroSliceFrom(vm: *Vm, op: Op, info: MacroInfo, comptime Elem: type, slice: []const Elem, start_idx: usize) RunError!void {
         switch (op) {
             .macro_all, .macro_exists => {
                 const is_all = op == .macro_all;
                 var saw_error: ?StackVal = null;
-                for (slice) |elem| {
+                for (slice[start_idx..]) |elem| {
                     vm.prog.locals[info.var_slot] = if (Elem == Value) elem else elem.key;
                     const p = try vm.subrun(info.pred_start, info.pred_end);
                     switch (p) {
@@ -1806,6 +2152,7 @@ pub const Compiler = struct {
     regexes: std.ArrayList(*regex.Regex),
     scope: std.ArrayList(ScopeEntry),
     n_locals: usize = 0,
+    macro_depth: usize = 0,
     max_stack: usize = 0,
     stack_depth: usize = 0,
     max_arity: usize = 0,
@@ -2493,41 +2840,84 @@ pub const Compiler = struct {
         try c.emitNode(kids[1]);
         c.popDepth(1);
 
-        // Jump over the predicate code (emitted inline).
-        const skip = c.here();
-        try c.emit(.{ .op = .jump, .a = 0 });
-
         // Allocate a local slot for the comprehension variable.
         const slot: u32 = @intCast(c.n_locals);
         c.n_locals += 1;
-        try c.scope.append(c.alloc, .{ .name = var_name, .slot = slot });
 
-        const pred_start = c.here();
-        try c.emitNode(kids[2]);
-        try c.emit(.{ .op = .ret });
-        const pred_end = c.here();
-
-        _ = c.scope.pop();
-
-        const after = c.here();
-        c.insts.items[skip].a = after;
-
-        try c.macros.append(c.alloc, .{
-            .var_slot = slot,
-            .pred_start = pred_start,
-            .pred_end = pred_end,
-        });
-        const macro_idx: u32 = @intCast(c.macros.items.len - 1);
-        const op: Op = switch (n.payload.macro) {
-            .all => .macro_all,
-            .exists => .macro_exists,
-            .exists_one => .macro_exists_one,
-            .filter => .macro_filter,
-            .map => .macro_map,
+        const kind: MacroLoopKind = switch (n.payload.macro) {
+            .all => .all,
+            .exists => .exists,
+            .exists_one => .exists_one,
+            .filter => .filter,
+            .map => .map,
             .map_filter => unreachable,
         };
-        try c.emit(.{ .op = op, .a = macro_idx });
+
+        // Keep single-instruction `cmp_local_*` predicates on the hoisted native
+        // fast loop (`macro_all` / `macro_exists`); lower multi-instruction
+        // comprehensions to in-stream `macro_enter` / `macro_step` loops.
+        const use_native_cmp = (kind == .all or kind == .exists) and c.isSingleLocalCmp(kids[2], var_name);
+        if (use_native_cmp or c.macro_depth >= 16) {
+            const skip = c.here();
+            try c.emit(.{ .op = .jump, .a = 0 });
+            try c.scope.append(c.alloc, .{ .name = var_name, .slot = slot });
+            const pred_start = c.here();
+            try c.emitNode(kids[2]);
+            c.popDepth(1);
+            try c.emit(.{ .op = .ret });
+            const pred_end = c.here();
+            _ = c.scope.pop();
+            const after = c.here();
+            c.insts.items[skip].a = after;
+            try c.macros.append(c.alloc, .{
+                .var_slot = slot,
+                .pred_start = pred_start,
+                .pred_end = pred_end,
+            });
+            const op: Op = switch (kind) {
+                .all => .macro_all,
+                .exists => .macro_exists,
+                .exists_one => .macro_exists_one,
+                .filter => .macro_filter,
+                .map => .macro_map,
+                else => unreachable,
+            };
+            try c.emit(.{ .op = op, .a = @intCast(c.macros.items.len - 1) });
+            c.pushDepth();
+            return;
+        }
+
+        const macro_idx: u32 = @intCast(c.macros.items.len);
+        try c.macros.append(c.alloc, .{ .var_slot = slot, .pred_start = 0, .pred_end = 0 });
+        try c.emit(.{ .op = .macro_enter, .a = macro_idx, .c = @backingInt(kind) });
+
+        c.macro_depth += 1;
+        try c.scope.append(c.alloc, .{ .name = var_name, .slot = slot });
+        const body_start = c.here();
+        try c.emitNode(kids[2]);
+        c.popDepth(1);
+        _ = c.scope.pop();
+        c.macro_depth -= 1;
+
+        try c.emit(.{ .op = .macro_step, .a = body_start, .c = @backingInt(kind) });
+        const after = c.here();
+        c.macros.items[macro_idx].pred_start = body_start;
+        c.macros.items[macro_idx].pred_end = after;
         c.pushDepth();
+    }
+
+    fn isSingleLocalCmp(c: *Compiler, node: ast.NodeIndex, var_name: []const u8) bool {
+        const n = c.tree.nodes[node];
+        if (n.kind != .call) return false;
+        const kids = c.tree.children(node);
+        if (kids.len != 2) return false;
+        const fid = stdlib.fnIdFromName(n.payload.str);
+        if (fid != .eq and fid != .ne and fid != .lt and fid != .le and fid != .gt and fid != .ge) return false;
+        const lhs = c.tree.nodes[kids[0]];
+        if (lhs.kind != .ident or lhs.flags.abs or !std.mem.eql(u8, lhs.payload.str, var_name)) return false;
+        if (c.localSlotOf(kids[1]) != null) return true;
+        if ((c.tryFold(kids[1]) catch null) != null) return true;
+        return false;
     }
 
     fn emitFilterMapMacro(
@@ -2540,12 +2930,40 @@ pub const Compiler = struct {
     ) Error!void {
         try c.emitNode(range_node);
         c.popDepth(1);
-        const skip = c.here();
-        try c.emit(.{ .op = .jump, .a = 0 });
         const slot: u32 = @intCast(c.n_locals);
         c.n_locals += 1;
 
-        const sub_start = c.here();
+        if (c.macro_depth >= 16) {
+            const skip = c.here();
+            try c.emit(.{ .op = .jump, .a = 0 });
+            const sub_start = c.here();
+            try c.scope.append(c.alloc, .{ .name = pred_var, .slot = slot });
+            try c.emitNode(pred_node);
+            c.popDepth(1);
+            _ = c.scope.pop();
+            const fc_pc = c.here();
+            try c.emit(.{ .op = .filter_check, .a = 0 });
+            try c.scope.append(c.alloc, .{ .name = trans_var, .slot = slot });
+            try c.emitNode(trans_node);
+            c.popDepth(1);
+            _ = c.scope.pop();
+            const ret_pc = c.here();
+            try c.emit(.{ .op = .ret });
+            const sub_end = c.here();
+            c.insts.items[fc_pc].a = ret_pc;
+            c.insts.items[skip].a = sub_end;
+            try c.macros.append(c.alloc, .{ .var_slot = slot, .pred_start = sub_start, .pred_end = sub_end });
+            try c.emit(.{ .op = .macro_map3, .a = @intCast(c.macros.items.len - 1) });
+            c.pushDepth();
+            return;
+        }
+
+        const macro_idx: u32 = @intCast(c.macros.items.len);
+        try c.macros.append(c.alloc, .{ .var_slot = slot, .pred_start = 0, .pred_end = 0 });
+        try c.emit(.{ .op = .macro_enter, .a = macro_idx, .c = @backingInt(MacroLoopKind.map3) });
+
+        c.macro_depth += 1;
+        const body_start = c.here();
         try c.scope.append(c.alloc, .{ .name = pred_var, .slot = slot });
         try c.emitNode(pred_node);
         c.popDepth(1);
@@ -2558,19 +2976,14 @@ pub const Compiler = struct {
         try c.emitNode(trans_node);
         c.popDepth(1);
         _ = c.scope.pop();
+        c.macro_depth -= 1;
 
-        const ret_pc = c.here();
-        try c.emit(.{ .op = .ret });
-        const sub_end = c.here();
-        c.insts.items[fc_pc].a = ret_pc;
-        c.insts.items[skip].a = sub_end;
-
-        try c.macros.append(c.alloc, .{
-            .var_slot = slot,
-            .pred_start = sub_start,
-            .pred_end = sub_end,
-        });
-        try c.emit(.{ .op = .macro_map3, .a = @intCast(c.macros.items.len - 1) });
+        const step_pc = c.here();
+        try c.emit(.{ .op = .macro_step, .a = body_start, .c = @backingInt(MacroLoopKind.map3) });
+        const after = c.here();
+        c.insts.items[fc_pc].a = step_pc;
+        c.macros.items[macro_idx].pred_start = body_start;
+        c.macros.items[macro_idx].pred_end = after;
         c.pushDepth();
     }
 
@@ -2584,24 +2997,43 @@ pub const Compiler = struct {
         }
         try c.emitNode(fkids[1]);
         c.popDepth(1);
-        const skip = c.here();
-        try c.emit(.{ .op = .jump, .a = 0 });
         const slot: u32 = @intCast(c.n_locals);
         c.n_locals += 1;
+
+        if (c.macro_depth >= 16) {
+            const skip = c.here();
+            try c.emit(.{ .op = .jump, .a = 0 });
+            try c.scope.append(c.alloc, .{ .name = fvar, .slot = slot });
+            const pred_start = c.here();
+            try c.emitNode(fkids[2]);
+            c.popDepth(1);
+            try c.emit(.{ .op = .ret });
+            const pred_end = c.here();
+            _ = c.scope.pop();
+            const after = c.here();
+            c.insts.items[skip].a = after;
+            try c.macros.append(c.alloc, .{ .var_slot = slot, .pred_start = pred_start, .pred_end = pred_end });
+            try c.emit(.{ .op = .macro_count, .a = @intCast(c.macros.items.len - 1) });
+            c.pushDepth();
+            return;
+        }
+
+        const macro_idx: u32 = @intCast(c.macros.items.len);
+        try c.macros.append(c.alloc, .{ .var_slot = slot, .pred_start = 0, .pred_end = 0 });
+        try c.emit(.{ .op = .macro_enter, .a = macro_idx, .c = @backingInt(MacroLoopKind.count) });
+
+        c.macro_depth += 1;
         try c.scope.append(c.alloc, .{ .name = fvar, .slot = slot });
-        const pred_start = c.here();
+        const body_start = c.here();
         try c.emitNode(fkids[2]);
-        try c.emit(.{ .op = .ret });
-        const pred_end = c.here();
+        c.popDepth(1);
         _ = c.scope.pop();
+        c.macro_depth -= 1;
+
+        try c.emit(.{ .op = .macro_step, .a = body_start, .c = @backingInt(MacroLoopKind.count) });
         const after = c.here();
-        c.insts.items[skip].a = after;
-        try c.macros.append(c.alloc, .{
-            .var_slot = slot,
-            .pred_start = pred_start,
-            .pred_end = pred_end,
-        });
-        try c.emit(.{ .op = .macro_count, .a = @intCast(c.macros.items.len - 1) });
+        c.macros.items[macro_idx].pred_start = body_start;
+        c.macros.items[macro_idx].pred_end = after;
         c.pushDepth();
     }
 
@@ -2616,13 +3048,42 @@ pub const Compiler = struct {
         const mvar = c.tree.nodes[mkids[0]].payload.str;
         try c.emitNode(mkids[1]);
         c.popDepth(1);
-        const skip = c.here();
-        try c.emit(.{ .op = .jump, .a = 0 });
         const slot1: u32 = @intCast(c.n_locals);
         const slot2: u32 = slot1 + 1;
         c.n_locals += 2;
+        const kind: MacroLoopKind = if (op == .macro_count) .count else .map_filter;
 
-        const sub_start = c.here();
+        if (c.macro_depth >= 16) {
+            const skip = c.here();
+            try c.emit(.{ .op = .jump, .a = 0 });
+            const sub_start = c.here();
+            try c.scope.append(c.alloc, .{ .name = mvar, .slot = slot1 });
+            try c.emitNode(mkids[2]);
+            c.popDepth(1);
+            _ = c.scope.pop();
+            const set_pc = c.here();
+            try c.emit(.{ .op = .set_local, .a = 0, .b = @intCast(slot2) });
+            try c.scope.append(c.alloc, .{ .name = filter_var, .slot = slot2 });
+            try c.emitNode(filter_pred);
+            c.popDepth(1);
+            _ = c.scope.pop();
+            const ret_pc = c.here();
+            try c.emit(.{ .op = .ret });
+            const sub_end = c.here();
+            c.insts.items[set_pc].a = ret_pc;
+            c.insts.items[skip].a = sub_end;
+            try c.macros.append(c.alloc, .{ .var_slot = slot1, .var_slot2 = slot2, .pred_start = sub_start, .pred_end = sub_end });
+            try c.emit(.{ .op = op, .a = @intCast(c.macros.items.len - 1) });
+            c.pushDepth();
+            return;
+        }
+
+        const macro_idx: u32 = @intCast(c.macros.items.len);
+        try c.macros.append(c.alloc, .{ .var_slot = slot1, .var_slot2 = slot2, .pred_start = 0, .pred_end = 0 });
+        try c.emit(.{ .op = .macro_enter, .a = macro_idx, .c = @backingInt(kind) });
+
+        c.macro_depth += 1;
+        const body_start = c.here();
         try c.scope.append(c.alloc, .{ .name = mvar, .slot = slot1 });
         try c.emitNode(mkids[2]);
         c.popDepth(1);
@@ -2635,20 +3096,14 @@ pub const Compiler = struct {
         try c.emitNode(filter_pred);
         c.popDepth(1);
         _ = c.scope.pop();
+        c.macro_depth -= 1;
 
-        const ret_pc = c.here();
-        try c.emit(.{ .op = .ret });
-        const sub_end = c.here();
-        c.insts.items[set_pc].a = ret_pc;
-        c.insts.items[skip].a = sub_end;
-
-        try c.macros.append(c.alloc, .{
-            .var_slot = slot1,
-            .var_slot2 = slot2,
-            .pred_start = sub_start,
-            .pred_end = sub_end,
-        });
-        try c.emit(.{ .op = op, .a = @intCast(c.macros.items.len - 1) });
+        const step_pc = c.here();
+        try c.emit(.{ .op = .macro_step, .a = body_start, .c = @backingInt(kind) });
+        const after = c.here();
+        c.insts.items[set_pc].a = step_pc;
+        c.macros.items[macro_idx].pred_start = body_start;
+        c.macros.items[macro_idx].pred_end = after;
         c.pushDepth();
     }
 
