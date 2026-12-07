@@ -395,9 +395,17 @@ pub const Map = struct {
     pub const Entry = struct { key: Value, value: Value };
 
     entries: []Entry,
-    /// Slot -> entry index + 1; 0 means empty.
+    /// Slot -> `(hash_tag << 24) | (entry_index + 1)`; 0 means empty.
+    /// Empty slice when `entries.len <= linear_scan_max`.
     index: []u32,
     mask: u32,
+
+    const index_mask: u32 = 0x00FF_FFFF;
+    const tag_mask: u32 = 0xFF00_0000;
+
+    inline fn hashTag(h: u64) u32 {
+        return @as(u32, @intCast(h >> 56)) << 24;
+    }
 
     pub const empty = Map{ .entries = &.{}, .index = &.{}, .mask = 0 };
 
@@ -411,23 +419,36 @@ pub const Map = struct {
     }
 
     fn build(m: *Map, alloc: std.mem.Allocator, entries: []Entry) error{ RepeatedKey, OutOfMemory }!void {
-        var cap: u32 = 8;
+        m.entries = entries;
+        if (entries.len <= linear_scan_max) {
+            for (entries, 0..) |e, i| {
+                for (entries[0..i]) |prev| {
+                    if (Value.eql(prev.key, e.key)) return error.RepeatedKey;
+                }
+            }
+            m.index = &.{};
+            m.mask = 0;
+            return;
+        }
+        var cap: u32 = 16;
         while (cap < entries.len * 2) cap *= 2;
         const index = try alloc.alloc(u32, cap);
         @memset(index, 0);
-        m.entries = entries;
         m.index = index;
         m.mask = cap - 1;
         for (entries, 0..) |e, i| {
-            const h = Value.hash(e.key) & m.mask;
-            var slot: usize = h;
+            const full_h = Value.hash(e.key);
+            const tag = hashTag(full_h);
+            var slot: usize = full_h & m.mask;
             while (true) {
                 const v = index[slot];
                 if (v == 0) {
-                    index[slot] = @intCast(i + 1);
+                    index[slot] = tag | @as(u32, @intCast(i + 1));
                     break;
                 }
-                if (Value.eql(entries[v - 1].key, e.key)) return error.RepeatedKey;
+                if ((v & tag_mask) == tag and Value.eql(entries[(v & index_mask) - 1].key, e.key)) {
+                    return error.RepeatedKey;
+                }
                 slot = (slot + 1) & m.mask;
             }
         }
@@ -455,12 +476,16 @@ pub const Map = struct {
             }
             return null;
         }
-        var slot: usize = Value.hash(key) & m.mask;
+        const full_h = Value.hash(key);
+        const tag = hashTag(full_h);
+        var slot: usize = full_h & m.mask;
         while (true) {
             const v = m.index[slot];
             if (v == 0) return null;
-            const e = &m.entries[v - 1];
-            if (Value.eql(e.key, key)) return e.value;
+            if ((v & tag_mask) == tag) {
+                const e = &m.entries[(v & index_mask) - 1];
+                if (Value.eql(e.key, key)) return e.value;
+            }
             slot = (slot + 1) & m.mask;
         }
     }
@@ -478,12 +503,15 @@ pub const Map = struct {
             }
             return null;
         }
+        const tag = hashTag(precomputed_hash);
         var slot: usize = precomputed_hash & m.mask;
         while (true) {
             const v = m.index[slot];
             if (v == 0) return null;
-            const e = &m.entries[v - 1];
-            if (e.key == .string_t and std.mem.eql(u8, e.key.string_t, key)) return e.value;
+            if ((v & tag_mask) == tag) {
+                const e = &m.entries[(v & index_mask) - 1];
+                if (e.key == .string_t and std.mem.eql(u8, e.key.string_t, key)) return e.value;
+            }
             slot = (slot + 1) & m.mask;
         }
     }
@@ -554,6 +582,22 @@ test "map" {
         .{ .key = .{ .uint_t = 1 }, .value = .{ .string_t = "uno" } },
     };
     try t.expectError(error.RepeatedKey, Map.init(a, &dup));
+    // Small maps (<= linear_scan_max) skip index allocation.
+    try t.expectEqual(@as(usize, 0), m.index.len);
+    // Larger maps (> linear_scan_max) build a tagged open-addressing index.
+    const big_entries = try a.alloc(Map.Entry, 16);
+    for (big_entries, 0..) |*e, i| {
+        const k = try std.fmt.allocPrint(a, "key_{d}", .{i});
+        e.* = .{ .key = .{ .string_t = k }, .value = .{ .int_t = @intCast(i) } };
+    }
+    const big = try Map.init(a, big_entries);
+    try t.expect(big.index.len >= 32);
+    for (0..16) |i| {
+        const k = try std.fmt.allocPrint(a, "key_{d}", .{i});
+        try t.expectEqual(@as(i64, @intCast(i)), big.getString(k, Map.hashString(k)).?.int_t);
+        try t.expectEqual(@as(i64, @intCast(i)), big.get(.{ .string_t = k }).?.int_t);
+    }
+    try t.expect(big.getString("missing", Map.hashString("missing")) == null);
 }
 
 test "hash consistency with equality" {
