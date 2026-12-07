@@ -102,6 +102,8 @@ pub const Op = enum(u8) {
     push_local,
     /// a: name index.
     push_var,
+    /// a: name index (referenced once outside loops; skips resolved_vars caching).
+    push_var_once,
     /// a: const index (field name), b: chain index or `no_chain`. Pops operand; map select.
     select,
     /// a: const index (field name). Pops operand; presence test (has()).
@@ -334,16 +336,66 @@ pub const Program = struct {
     /// Cached binding index hint per variable for O(1) resolution when
     /// callers pass bindings in consistent order.
     last_var_idx: []u32,
+    /// Cached binding index hint per qualified-name chain.
+    last_chain_var_idx: []u32,
     /// Fallback resolved flags when a program references > 64 distinct vars.
     var_resolved_extra: []bool,
+    /// Non-null when the entire program folded to a single constant value.
+    const_result: ?Value = null,
     /// True when `run_candidates` already holds the empty-container lists.
     chains_empty_ready: bool = false,
     /// Candidates per chain for the current run (container-expanded).
     run_candidates: [][]const []const u8,
     /// Bindings of the current run.
     run_vars: []const Binding,
-    /// Active in-stream comprehension loop frames (reused across runs).
-    loop_frames: [16]LoopFrame = undefined,
+    /// Active in-stream comprehension loop frames (allocated only if program has macros).
+    loop_frames: []LoopFrame,
+
+    /// Variable names referenced by this program, in slot order for `runSlots`.
+    pub fn varNames(prog: *const Program) []const []const u8 {
+        return prog.names;
+    }
+
+    /// Evaluate the program using positional `slots` aligned with `varNames()`
+    /// (empty container). Avoids per-run variable name matching and caching
+    /// for hosts that repeatedly evaluate a compiled Program over a fixed schema.
+    pub fn runSlots(
+        prog: *Program,
+        alloc: std.mem.Allocator,
+        slots: []const Value,
+        opts: RunOptions,
+    ) RunError!RunResult {
+        if (prog.const_result) |v| {
+            if (opts.max_steps == null and opts.cancel == null) {
+                return .{ .value = v };
+            }
+        }
+        var vm = Vm{
+            .prog = prog,
+            .ctx = stdlib.Ctx.init(alloc),
+            .sp = 0,
+            .container = "",
+            .slot_vars = slots,
+            .limited = opts.max_steps != null or opts.cancel != null,
+            .max_steps = opts.max_steps,
+            .cancel = opts.cancel,
+        };
+        vm.ctx.regexes = prog.regexes;
+        vm.ctx.ext = prog.ext;
+        prog.run_vars = &.{};
+        if (prog.var_resolved_extra.len > 0) @memset(prog.var_resolved_extra, false);
+        if (prog.chains.len > 0 and !prog.chains_empty_ready) {
+            vm.prepareChains("") catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => unreachable,
+            };
+        }
+        const r = try vm.execStackVal(0, @intCast(prog.insts.len));
+        return switch (r) {
+            .val => |v| .{ .value = v },
+            .err => |e| .{ .err = e.msg },
+        };
+    }
 
     /// Evaluate the program. `alloc` backs values constructed during the
     /// run (lists, maps, strings) and error messages.
@@ -354,6 +406,11 @@ pub const Program = struct {
         container: []const u8,
         opts: RunOptions,
     ) RunError!RunResult {
+        if (prog.const_result) |v| {
+            if (opts.max_steps == null and opts.cancel == null) {
+                return .{ .value = v };
+            }
+        }
         var vm = Vm{
             .prog = prog,
             .ctx = stdlib.Ctx.init(alloc),
@@ -405,7 +462,9 @@ pub const Program = struct {
         alloc.free(prog.args_buf);
         alloc.free(prog.resolved_vars);
         alloc.free(prog.last_var_idx);
+        alloc.free(prog.last_chain_var_idx);
         alloc.free(prog.var_resolved_extra);
+        alloc.free(prog.loop_frames);
         for (prog.run_candidates) |list| alloc.free(list);
         alloc.free(prog.run_candidates);
         alloc.destroy(prog);
@@ -427,6 +486,8 @@ const Vm = struct {
     err_mask: u64 = 0,
     overflow_errs: u32 = 0,
     container: []const u8,
+    /// Optional positional variable slots supplied via `Program.runSlots`.
+    slot_vars: ?[]const Value = null,
     /// Bitmask of lazily resolved variables (for indices 0..63).
     resolved_mask: u64 = 0,
     filter_skip: bool = false,
@@ -538,6 +599,10 @@ const Vm = struct {
     /// Lazily resolve variable `idx` on first access in this run, using
     /// `last_var_idx[idx]` as an O(1) hint before falling back to linear scan.
     inline fn getVar(vm: *Vm, idx: u32) StackVal {
+        if (vm.slot_vars) |sv| {
+            if (idx < sv.len) return .{ .val = sv[idx] };
+            return vm.resolveVarAt(idx);
+        }
         if (idx < 64) {
             const bit = @as(u64, 1) << @intCast(idx);
             if ((vm.resolved_mask & bit) != 0) return vm.prog.resolved_vars[idx];
@@ -552,6 +617,27 @@ const Vm = struct {
         vm.prog.resolved_vars[idx] = sv;
         vm.prog.var_resolved_extra[extra_idx] = true;
         return sv;
+    }
+
+    inline fn pushVarOnce(vm: *Vm, idx: u32) void {
+        if (vm.slot_vars) |sv| {
+            if (idx < sv.len) {
+                vm.pushVal(sv[idx]);
+                return;
+            }
+        } else {
+            const prog = vm.prog;
+            if (vm.container.len == 0 or prog.name_abs[idx]) {
+                const vars = prog.run_vars;
+                const hint = prog.last_var_idx[idx];
+                const name = prog.names[idx];
+                if (hint < vars.len and std.mem.eql(u8, vars[hint].name, name)) {
+                    vm.pushVal(vars[hint].value);
+                    return;
+                }
+            }
+        }
+        vm.push(vm.resolveVarAt(idx));
     }
 
     fn resolveVarAt(vm: *Vm, idx: u32) StackVal {
@@ -641,6 +727,11 @@ const Vm = struct {
             },
             .push_var => {
                 vm.push(vm.getVar(insts[pc].a));
+                pc += 1;
+                continue :sw insts[pc].op;
+            },
+            .push_var_once => {
+                vm.pushVarOnce(insts[pc].a);
                 pc += 1;
                 continue :sw insts[pc].op;
             },
@@ -1861,10 +1952,22 @@ const Vm = struct {
 
     fn resolveQualified(vm: *Vm, chain_idx: u32, operand: StackVal) StackVal {
         const candidates = vm.prog.run_candidates[chain_idx];
-        for (candidates) |cand| {
-            for (vm.prog.run_vars) |v| {
-                if (std.mem.eql(u8, v.name, cand)) {
-                    return .{ .val = v.value };
+        const vars = vm.prog.run_vars;
+        if (vars.len > 0) {
+            const hint = vm.prog.last_chain_var_idx[chain_idx];
+            if (hint < vars.len) {
+                for (candidates) |cand| {
+                    if (std.mem.eql(u8, vars[hint].name, cand)) {
+                        return .{ .val = vars[hint].value };
+                    }
+                }
+            }
+            for (candidates) |cand| {
+                for (vars, 0..) |v, vi| {
+                    if (std.mem.eql(u8, v.name, cand)) {
+                        vm.prog.last_chain_var_idx[chain_idx] = @intCast(vi);
+                        return .{ .val = v.value };
+                    }
                 }
             }
         }
@@ -2307,6 +2410,7 @@ pub const Compiler = struct {
     consts: std.ArrayList(Value),
     names: std.ArrayList([]const u8),
     name_abs: std.ArrayList(bool),
+    name_uses: std.ArrayList(u32),
     chains: std.ArrayList([]const u8),
     chain_abs: std.ArrayList(bool),
     macros: std.ArrayList(MacroInfo),
@@ -2360,6 +2464,7 @@ pub const Compiler = struct {
             .consts = .empty,
             .names = .empty,
             .name_abs = .empty,
+            .name_uses = .empty,
             .chains = .empty,
             .chain_abs = .empty,
             .macros = .empty,
@@ -2404,11 +2509,16 @@ pub const Compiler = struct {
     }
 
     fn addName(c: *Compiler, name: []const u8, abs: bool) Error!u32 {
+        const weight: u32 = if (c.macro_depth > 0) 2 else 1;
         for (c.names.items, 0..) |n, i| {
-            if (std.mem.eql(u8, n, name) and c.name_abs.items[i] == abs) return @intCast(i);
+            if (std.mem.eql(u8, n, name) and c.name_abs.items[i] == abs) {
+                c.name_uses.items[i] +|= weight;
+                return @intCast(i);
+            }
         }
         try c.names.append(c.alloc, name);
         try c.name_abs.append(c.alloc, abs);
+        try c.name_uses.append(c.alloc, weight);
         return @intCast(c.names.items.len - 1);
     }
 
@@ -3370,11 +3480,23 @@ pub const Compiler = struct {
         const n_names = c.names.items.len;
         const n_chains = c.chains.items.len;
 
+        // Specialize single-use variables outside loops to `push_var_once`.
+        for (c.insts.items) |*inst| {
+            if (inst.op == .push_var and c.name_uses.items[inst.a] == 1) {
+                inst.op = .push_var_once;
+            }
+        }
+        c.name_uses.deinit(alloc);
+
         prog.backing = alloc;
         prog.ext = c.options.ext;
         prog.host = c.options.host;
         prog.insts = c.insts.toOwnedSlice(alloc) catch return error.OutOfMemory;
         prog.consts = c.consts.toOwnedSlice(alloc) catch return error.OutOfMemory;
+        prog.const_result = if (prog.insts.len == 2 and prog.insts[0].op == .push_const and prog.insts[1].op == .ret)
+            prog.consts[prog.insts[0].a]
+        else
+            null;
         prog.const_hashes = alloc.alloc(u64, prog.consts.len) catch return error.OutOfMemory;
         for (prog.consts, 0..) |v, i| {
             prog.const_hashes[i] = if (v == .string_t) Map.hashString(v.string_t) else 0;
@@ -3391,15 +3513,21 @@ pub const Compiler = struct {
         prog.max_arity = @max(c.max_arity, 2);
 
         // Run state.
-        const stack_cap = @max(c.max_stack, 1) + 64;
+        const stack_cap = @max(c.max_stack, 1) + 16;
         prog.stack = alloc.alloc(Value, stack_cap) catch return error.OutOfMemory;
         prog.stack_errs = alloc.alloc(StackErrSlot, stack_cap) catch return error.OutOfMemory;
-        @memset(prog.stack_errs, .{});
+        if (stack_cap > 63) @memset(prog.stack_errs[63..], .{});
         prog.locals = alloc.alloc(Value, @max(c.n_locals, 1)) catch return error.OutOfMemory;
+        prog.loop_frames = if (prog.macros.len > 0)
+            (alloc.alloc(LoopFrame, 16) catch return error.OutOfMemory)
+        else
+            &.{};
         prog.args_buf = alloc.alloc(Value, prog.max_arity) catch return error.OutOfMemory;
         prog.resolved_vars = alloc.alloc(StackVal, @max(n_names, 1)) catch return error.OutOfMemory;
         prog.last_var_idx = alloc.alloc(u32, @max(n_names, 1)) catch return error.OutOfMemory;
         @memset(prog.last_var_idx, 0);
+        prog.last_chain_var_idx = alloc.alloc(u32, @max(n_chains, 1)) catch return error.OutOfMemory;
+        @memset(prog.last_chain_var_idx, 0);
         prog.var_resolved_extra = if (n_names > 64)
             (alloc.alloc(bool, n_names - 64) catch return error.OutOfMemory)
         else
@@ -3753,5 +3881,37 @@ const tests = struct {
         // Budget charges each entered instruction range its full length:
         // 10 iterations of a 4-instruction predicate cannot fit in 10.
         try testing.expectError(error.BudgetExceeded, prog_m.run(a, &ivars, "", .{ .max_steps = 10 }));
+    }
+
+    test "vm runSlots schema-bound activation" {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const parsed = try parser.parseSrc(a, "x < 100 && x > 10 || y == 42", .{});
+        const prog = try Compiler.compile(a, parsed.ok, .{});
+        const names = prog.varNames();
+        try testing.expectEqual(@as(usize, 2), names.len);
+        try testing.expectEqualStrings("x", names[0]);
+        try testing.expectEqualStrings("y", names[1]);
+
+        const slots1 = [_]Value{ .{ .int_t = 42 }, .{ .int_t = 17 } };
+        const r1 = try prog.runSlots(a, &slots1, .{});
+        try testing.expect(r1 == .value and r1.value == .bool_t and r1.value.bool_t);
+
+        const slots2 = [_]Value{ .{ .int_t = 5 }, .{ .int_t = 17 } };
+        const r2 = try prog.runSlots(a, &slots2, .{});
+        try testing.expect(r2 == .value and r2.value == .bool_t and !r2.value.bool_t);
+
+        const slots3 = [_]Value{ .{ .int_t = 5 }, .{ .int_t = 42 } };
+        const r3 = try prog.runSlots(a, &slots3, .{});
+        try testing.expect(r3 == .value and r3.value == .bool_t and r3.value.bool_t);
+
+        // Constant-folded program still honors RunOptions budgets/cancel.
+        const cp = try parser.parseSrc(a, "1 + 2 * 3", .{});
+        const cprog = try Compiler.compile(a, cp.ok, .{});
+        const cr = try cprog.runSlots(a, &.{}, .{});
+        try testing.expect(cr == .value and cr.value == .int_t and cr.value.int_t == 7);
+        try testing.expectError(error.BudgetExceeded, cprog.runSlots(a, &.{}, .{ .max_steps = 1 }));
     }
 };
