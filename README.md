@@ -10,26 +10,35 @@ untrusted code. This project implements the language (values, operators,
 standard functions, macros) with a focus on **low evaluation latency and low
 memory usage**:
 
-- one-time parse + compile to a flat instruction stream; evaluate many
-  times;
-- compile-time constant folding (literal arithmetic, list/map/string
-  construction, regex pooling for constant patterns);
-- interned function dispatch with fast paths for `==`, int ordering,
-  string functions, `in`, and `size`;
-- comprehension variables compiled to lexical slots (no name lookup in
-  loops);
-- program-owned operand stack / locals / argument buffers, reused across
-  runs: steady-state evaluation of expressions that construct no
-  lists/maps/strings performs **zero heap allocations**;
-- a Pike-VM regex engine (RE2 syntax subset) with linear-time matching and
-  anchored-pattern fast paths;
+- one-time parse + compile to a flat stream of 8-byte packed instructions
+  executed by a labeled-switch threaded VM; evaluate many times;
+- compile-time constant folding and precomputation (literal arithmetic,
+  comparisons, logic, list/map/string construction, closed pure macros,
+  constant `in` hash sets, precompiled `string.format` templates, and
+  pooled regexes for constant patterns);
+- specialized and fused opcodes for hot paths (arithmetic, comparisons,
+  indexing, `size`, bitwise ops, constant string methods, pre-hashed map
+  lookups, `in`), with a 24-byte `Value` operand stack and register
+  `err_mask` error side-band;
+- comprehension variables compiled to lexical slots, in-stream
+  comprehension loops, fused chained comprehensions (`filter`+`map`,
+  `map`+`filter`, `size(filter(...))`), and hoisted native comparison
+  loops;
+- program-owned operand stack / locals / argument buffers reused across
+  runs, with lazy cached-index variable resolution (or positional
+  `Program.runSlots` for fixed schemas): steady-state evaluation of
+  expressions that construct no lists/maps/strings performs **zero heap
+  allocations**;
+- a linear-time regex engine (RE2 syntax subset) with pure-literal SIMD
+  fast paths, a bounded lazy DFA with SIMD prefix prefiltering, and a
+  Pike-VM fallback;
 - heterogeneous runtime semantics per the spec (cross-type numeric
   equality/ordering via int→double cast, commutative `&&`/`||` error
   absorption, `?:` short-circuiting, container-based name resolution).
 
 ## Performance
 
-Benchmarks (`zig build -Doptimize=ReleaseFast bench`, batched rdtsc
+Benchmarks (`zig build -Doptimize=ReleaseFast bench`, batched monotonic
 timing, single thread, AMD64) versus
 [cel-go](https://github.com/cel-expr/cel-go) v0.33.4 (Go 1.27, typed
 environment, `Program.Eval`) on the same corpus and machine:
@@ -60,37 +69,46 @@ allocation); no allocator round-trips in steady state.
 
 Parse: ~1.6 us/expression; compile: ~1.7 us/expression (one-time costs).
 
-Notes on methodology and remaining headroom are in `bench/bench.zig` and
-the commit history. The evaluator is at a local optimum for its
-architecture (per-instruction cost ~6 ns; further gains would require
-unboxed value representations with ~20-30% upside).
+Measurement methodology (batched timing, per-run counting arena) is in
+`bench/bench.zig`; optimization history is in the commit log. The table
+above benchmarks `Program.run` with named `Binding` slices — callers
+evaluating a compiled `Program` repeatedly over a fixed schema can use
+`Program.runSlots` to avoid variable-name matching. Further evaluator
+gains beyond the current bytecode VM would mainly come from tighter or
+unboxed value representations (below the current 24-byte tagged `Value`),
+register-based bytecode, or JIT/AOT lowering.
 
 ## Conformance
 
-`zig build conformance` runs the vendored cel-spec simple suites:
+`zig build conformance` runs the vendored cel-spec simple suites
+(including `math_ext` and `string_ext`):
 
 ```
 TOTAL: 1574 passed, 0 failed, 327 skipped (74 message mismatches, non-fatal)
 ```
 
-Skipped tests require unimplemented features: protocol buffer messages
-(`proto2`/`proto3`/`enums`/`wrappers`/`dynamic` JSON values), extension
-libraries, unknown-set semantics, or check-phase type deduction. Error
-message *content* mismatches are reported but non-fatal (the spec's error
-strings are runtime-specific; the official runners do not match them
-exactly either).
+Skipped and unvendored tests require unimplemented features: protocol
+buffer messages (`proto2`/`proto3`/`enums`/`wrappers`/`dynamic` JSON
+values), other extension libraries (`cel.bind`, optional types, etc.),
+unknown-set semantics, or check-phase type deduction. Error message
+*content* mismatches are reported but non-fatal (the spec's error strings
+are runtime-specific; the official runners do not match them exactly
+either).
 
 ## Usage
 
-Command line:
+Command line (`--math` and `--strings` enable the corresponding extensions):
 
     zig build
     ./zig-out/bin/cel eval '1 + 2 * 3 == size([1, 2, 3])'
     ./zig-out/bin/cel eval --bind x=42 --bind items='[1, 2, 3]' \
         'items.filter(x, x > 1).map(x, x * x)'
+    ./zig-out/bin/cel eval --strings --bind name='"alice"' \
+        "'hello %s'.format([name])"
 
-As a library, add the package (`zig fetch --save <tarball-or-url>` writes the
-`.dependencies` entry) and wire up the module:
+As a library (requires Zig 0.17.1+), add the package
+(`zig fetch --save=cel <tarball-or-url>` writes the `.dependencies` entry)
+and wire up the module:
 
 ```zig
 // build.zig
@@ -139,17 +157,20 @@ pub fn main() !void {
 
 `Program.run` reuses the program's stack and buffers, so a single Program
 must not be evaluated concurrently (compile one per thread). Values built
-by a run reference the arena passed to it.
+by a run reference the arena passed to it. For hosts repeatedly evaluating
+a compiled `Program` over a fixed schema, `Program.runSlots(alloc, slots, opts)`
+accepts a positional `[]const Value` slice aligned with `Program.varNames()`
+to skip per-run variable-name matching.
 
-For untrusted expressions, `Program.run` takes `RunOptions`: an optional
-`max_steps` instruction budget (runs exceeding it abort with
-`error.BudgetExceeded`) and an optional `cancel: *cel.vm.Cancel` flag
-(aborting with `error.Canceled`, polled at comprehension-iteration
+For untrusted expressions, `Program.run` and `Program.runSlots` take
+`RunOptions`: an optional `max_steps` instruction budget (runs exceeding
+it abort with `error.BudgetExceeded`) and an optional `cancel: *cel.vm.Cancel`
+flag (aborting with `error.Canceled`, polled at comprehension-iteration
 granularity; call `Cancel.request()` from another thread or signal
 handler). The budget is charged conservatively — every entered instruction
 range counts in full, so short-circuited branches count their untaken side
-— which keeps limit enforcement off the hot evaluation loop (benchmarks
-are unchanged without limits).
+— and compiled out of the unlimited dispatch loop (benchmarks are
+unchanged without limits).
 
 ## Host functions
 
@@ -198,7 +219,8 @@ cancellation, and must terminate on their own.
 - Standard functions: arithmetic, comparisons, equality, `in`, indexing,
   `size`, `contains`/`startsWith`/`endsWith`/`matches`, conversions,
   timestamp/duration accessors with timezones.
-- Extensions (opt-in at parse and evaluation time, like cel-go):
+- Extensions (opt-in at parse and compile time via `parser.Options.ext`
+  and `vm.CompileOptions.ext`, or CLI `--math`/`--strings`, like cel-go):
   - **math**: `math.greatest`/`math.least` var-arg macros (expanding to
     `math.@min`/`math.@max` with heterogeneous numeric comparison),
     `ceil`, `floor`, `round`, `trunc`, `abs`, `sign`, `isInf`, `isNaN`,
@@ -212,11 +234,13 @@ cancellation, and must terminate on their own.
     Go-`strconv`-compatible `%.Nf`/`%.Ne` rounding via exact decimal
     expansion of the double).
 - Not implemented: protocol buffer messages (no protobuf dependency),
-  protobuf wrappers, `google.protobuf.Any` unwrapping, extension
-  libraries (`cel.bind`, optional types, math/string extensions), the
-  optional type-checking phase.
+  protobuf wrappers, `google.protobuf.Any` unwrapping, other extension
+  libraries (`cel.bind`, optional types, etc.), unknown-set semantics, and
+  the optional type-checking phase.
 
 ## Development
+
+Requires Zig 0.17.1+.
 
     zig build test        # unit + conformance tests
     zig build conformance # conformance suite only (also installs cel-conformance)
